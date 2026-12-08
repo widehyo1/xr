@@ -47,6 +47,8 @@ xj doctor      # 점검
 
 hook은 오류가 나도 항상 종료 코드 0으로 끝나 세션을 막지 않는다. 오류는 `$XR_HOME/hook-errors.log`에 남는다. 호출당 추가 지연은 수 ms다.
 
+PostToolUse hook은 성공으로 끝난 명령의 출력에 오류 문구가 있고 종료 코드가 가려졌거나(`| tail` 등) 문구가 stderr에 있으면, 그리고 zsh가 glob을 풀지 못했으면(`no matches found`) 그 사실을 에이전트 문맥에 넣는다. 조건은 `hidden_failure`와 같다. 하위 에이전트와 workflow 에이전트에게도 전달된다.
+
 SessionStart hook은 그 디렉터리에서 아직 실행 중인 B단계 작업을 에이전트 문맥에 넣는다. `/clear`나 compact 뒤에도 에이전트가 돌던 작업을 안다.
 
 ## xr run

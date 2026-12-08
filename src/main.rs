@@ -870,6 +870,23 @@ fn tool_message(line: &str, head: &str) -> bool {
         || re(&RE, r"^((zsh|bash|sh|dash|env|xargs)(:| )|\(eval\):\d+|Parse error|Runtime error|[A-Z][a-z]+ Error:|Error:|fatal:|error:)").is_match(line)
 }
 
+/// 성공으로 끝난 실행에서 찾은 오류 문구를 에이전트에게 알릴 글. 알릴 일이 아니면 None.
+/// 조건은 뷰의 hidden_failure와 같고(종료 코드가 가려졌거나 문구가 stderr에 있음), 셸이 낸 glob 실패는 항상 알린다.
+fn post_warning(class: &str, stream: &str, line: &str, masked: bool) -> Option<String> {
+    let glob = (line.starts_with("(eval):") || line.starts_with("zsh:")) && line.contains("no matches found");
+    if !(masked || stream == "stderr" || glob) {
+        return None;
+    }
+    let mut text = format!("xr: 이 명령은 종료 코드 0으로 끝났지만 출력에 오류 문구가 있다 [{class}]: {line}\n");
+    if glob {
+        text.push_str("zsh가 glob을 풀지 못해 그 명령은 실행되지 않았다. 패턴을 따옴표로 감싸 다시 실행한다(예: --include='*.ts').\n");
+    }
+    if masked {
+        text.push_str("마지막 단계(| tail, || true, echo 등)가 종료 코드를 가린다. 성공으로 보고하기 전에 실제 결과를 확인한다(예: set -o pipefail. 단계별 코드는 zsh ${pipestatus[1]}, bash ${PIPESTATUS[0]}).\n");
+    }
+    Some(text)
+}
+
 fn turn_file(session: &str) -> PathBuf {
     root().join("run/turn").join(safe_name(session))
 }
@@ -1015,6 +1032,12 @@ fn hook_post(p: &Value) -> Result<()> {
         "error_line": found.as_ref().map(|(_, (_, line))| line.as_str()),
     })))?;
     let _ = fs::remove_file(entry_path);
+    if state == "succeeded" {
+        let masked = entry["exit_masked"].as_bool().unwrap_or(false);
+        if let Some(text) = found.as_ref().and_then(|(stream, (class, line))| post_warning(class, stream, line, masked)) {
+            println!("{}", json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}));
+        }
+    }
     Ok(())
 }
 
@@ -1691,6 +1714,12 @@ mod tests {
         assert!(tool_message("(eval):1: no matches found: /x/*.db", "ls"));
         assert!(tool_message("Parse error near line 1: no such column: status", "sqlite3"));
         assert!(!tool_message("KeyError는 키가 없을 때 난다", "cat"));
+        assert!(post_warning("test_fail", "stdout", "1 failed", true).unwrap().contains("종료 코드를 가린다"));
+        assert_eq!(post_warning("test_fail", "stdout", "1 failed", false), None);
+        assert!(post_warning("exception", "stderr", "fatal: x", false).is_some());
+        let glob = post_warning("shell_syntax", "stdout", "(eval):1: no matches found: --include=*.ts", false).unwrap();
+        assert!(glob.contains("따옴표") && !glob.contains("가린다"));
+        assert_eq!(post_warning("shell_syntax", "stdout", "|Young men and women, unmatched among warmongers", false), None);
         let long = "x".repeat(200_000) + "\nzsh: command not found: foo\n";
         assert_eq!(classify_error(&long).unwrap().0, "command_missing");
     }

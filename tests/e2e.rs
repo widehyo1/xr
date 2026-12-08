@@ -161,7 +161,13 @@ fn hook_records_turn_fingerprint_and_hidden_error() {
     let pre = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"toolu_9","session_id":"s9","cwd":"/tmp","tool_input":{"command":"cd /tmp && make build 2>&1 | tail -5"}}"#;
     let post = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"toolu_9","session_id":"s9","duration_ms":12,"tool_response":{"stdout":"cc: error\nmake: foo.c: No such file or directory\n","stderr":"","interrupted":false}}"#;
     assert!(xr(&h, &["hook", "pre"], Some(pre)).status.success());
-    assert!(xr(&h, &["hook", "post"], Some(post)).status.success());
+    let out = xr(&h, &["hook", "post"], Some(post));
+    assert!(out.status.success());
+    // 가려진 실패는 에이전트에게 돌려준다
+    let warn: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(warn["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    let text = warn["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(text.contains("[path_missing]: make: foo.c: No such file or directory") && text.contains("종료 코드를 가린다"));
     assert!(xr(&h, &["hook", "stop"], Some(r#"{"hook_event_name":"Stop","session_id":"s9","cwd":"/tmp"}"#)).status.success());
     let ev = events(&h);
     let turns: Vec<&Value> = ev.iter().filter(|e| e["type"] == "turn").collect();
@@ -181,7 +187,8 @@ fn hook_records_turn_fingerprint_and_hidden_error() {
     let pre = r#"{"tool_name":"Bash","tool_use_id":"toolu_10","session_id":"s9","cwd":"/tmp","tool_input":{"command":"cat notes.md"}}"#;
     let post = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"toolu_10","tool_response":{"stdout":"KeyError 설명\n","stderr":""}}"#;
     assert!(xr(&h, &["hook", "pre"], Some(pre)).status.success());
-    assert!(xr(&h, &["hook", "post"], Some(post)).status.success());
+    let out = xr(&h, &["hook", "post"], Some(post));
+    assert!(out.status.success() && out.stdout.is_empty(), "알릴 것이 없으면 아무것도 내지 않는다");
     let last = events(&h).into_iter().rfind(|e| e["type"] == "status").unwrap();
     assert!(last["error_class"].is_null());
     // 읽기 명령이라도 도구가 직접 낸 오류 줄은 잡는다
