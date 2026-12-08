@@ -91,6 +91,8 @@ xr end "$id" --state $([ $rc -eq 0 ] && echo succeeded || echo failed) --exit-co
 | `xj show [ID]` | 명령, 상태 이력, 스크립트, 로그 |
 | `xj env [ID] [정규식]` | 실행 시점 환경변수 전부를 `KEY=VALUE` 줄로. 터미널이면 pager로 연다 |
 | `xj script [ID]` | 스크립트 원본 |
+| `xj running [N] [keep]` | 지금 실행 중인 Bash 호출(주·하위 에이전트, 백그라운드)과 출력 끝 N줄. Claude Code가 실행 중에 쓰는 출력 파일(`…/tasks/<id>.output`)을 읽으므로 hook이 필요 없다 |
+| `xj keep [ID\|all]` | 실행 중인 호출의 출력을 `logs/`에 따라 쓴다(`log` 이벤트 `stream: task`). 호출이 끝나 Claude Code가 파일을 지워도 전체 출력이 남고 `xj log`로 본다. 원본 파일은 읽기만 한다(링크·이동하면 Claude Code가 그 명령을 죽인다) |
 | `xj output [ID]` | A단계 실행의 출력. Claude Code 대화 기록에서 찾는다(하위 에이전트·workflow 에이전트 기록 포함) |
 | `xj bg [ID\|task id] [N]` | 백그라운드 Bash(`run_in_background`)의 출력 끝 N줄 |
 | `xj agents [세션\|latest]` | 세션의 하위 에이전트별 상태, 마지막 도구 호출, Bash 실행·실패 수 |

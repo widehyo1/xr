@@ -181,6 +181,51 @@ bg id="latest" n="50":
     echo "== $p" >&2
     tail -n '{{n}}' "$p"
 
+# 지금 실행 중인 Bash 호출(주·하위 에이전트, 백그라운드)과 그 출력 끝 n줄. Claude Code가 실행 중에 쓰는 출력 파일을 읽는다(hook 불필요). keep: 남길 대상(xj keep 참고)
+running n="15" keep="":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    entries=$(xr ps -a --json | jq -c '.data[] | select(.tier == "A")')
+    self=" "; p=$$; while [ "${p:-1}" -gt 1 ]; do self+="$p "; p=$(ps -o ppid= -p "$p" | tr -d ' '); done
+    pids=$( { pgrep -x claude; jq -r '.claude_pid // empty' <<< "$entries"; } 2>/dev/null | sort -un)
+    shown=0
+    for cp in $pids; do
+      for c in $(pgrep -P "$cp" 2>/dev/null); do
+        case "$self" in *" $c "*) continue ;; esac
+        out=$(lsof -a -p "$c" -d 1 -Fn 2>/dev/null | sed -n 's/^n//p')
+        case "$out" in */tasks/*.output) ;; *) continue ;; esac
+        args=$(ps -o args= -p "$c"); et=$(ps -o etime= -p "$c" | tr -d ' ')
+        cmd=${args##*&& eval \'}; cmd=${cmd%%\' < /dev/null*}
+        sid=$(basename "$(dirname "$(dirname "$out")")")
+        id='?'; agent='-'
+        while IFS=$'\t' read -r eid aid head; do
+          [ -n "$head" ] && [[ "$cmd" == "$head"* ]] && { id=$eid; agent=${aid:0:8}; }
+        done < <(jq -r --arg s "$sid" 'select(.session_id == $s) | [.exec_id, (.agent_id // "-"), (.command | split("\n")[0] | split("\u0027")[0] | .[0:40])] | @tsv' <<< "$entries")
+        echo "== $id  agent=$agent  pid=$c  elapsed=$et  session=${sid:0:8}"
+        echo "   \$ ${cmd:0:160}"
+        echo "   $out"
+        [ '{{n}}' = 0 ] || tail -n '{{n}}' "$out" | sed 's/^/   | /'
+        if [ -n '{{keep}}' ] && { [ '{{keep}}' = all ] || [[ "$id" == '{{keep}}'* ]]; }; then
+          kid=$id; [ "$kid" = '?' ] && kid="task-$(basename "$out" .output)"
+          dest="$XR_HOME/logs/$kid.log"
+          if [ -e "$dest" ]; then echo "   kept: 이미 있다 $dest"
+          else
+            # 원본은 읽기만 한다. 하드링크·이동은 Claude Code가 출력 파일 변조로 보고 그 명령을 죽인다.
+            # 따라 읽는 프로세스를 세션에서 떼어 띄우고, 그 셸(pid)이 끝나면 남은 부분까지 받은 뒤 멈춘다.
+            perl -MPOSIX -e 'setsid(); exec @ARGV' sh -c 'tail -n +1 -f "$1" > "$2" 2>/dev/null & t=$!; while kill -0 "$3" 2>/dev/null; do sleep 0.2; done; sleep 1; kill "$t" 2>/dev/null' keep "$out" "$dest" "$c" </dev/null >/dev/null 2>&1 &
+            jq -nc --arg id "$kid" --arg p "$dest" '{type: "log", exec_id: $id, path: $p, stream: "task"}' | xr record
+            echo "   kept: $dest (호출이 끝날 때까지 따라 쓴다)"
+          fi
+        fi
+        shown=$((shown + 1))
+      done
+    done
+    [ "$shown" -gt 0 ] || echo "실행 중인 Bash 호출 없음"
+
+# 실행 중인 Bash 호출의 출력을 logs/에 남긴다(끝난 뒤 xj log <ID>). ID: exec_id 앞부분 | all
+keep id="all":
+    @just --justfile {{justfile()}} running 0 '{{id}}'
+
 # 세션의 하위 에이전트(workflow 포함)별 상태·마지막 행동·Bash 실행 수. session: current | 세션 ID 앞부분 | latest
 agents session="current":
     #!/usr/bin/env bash
