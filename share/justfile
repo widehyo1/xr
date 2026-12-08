@@ -1,6 +1,7 @@
-# xr 전역 justfile. 데이터 디렉터리(~/.xr)에 설치되어 그 자리에서 실행된다.
-# 별칭: alias xj='just --justfile ~/.xr/justfile'
+# xr 전역 justfile. 데이터 디렉터리(XR_HOME, 기본 ~/.xr)에 설치되어 그 자리에서 실행된다.
+# 실행기: xj [레시피] [인자...]  (= just --justfile ~/.xr/justfile ...)
 # ID 자리에는 전체 exec_id, 앞부분(prefix), latest를 쓸 수 있다.
+# 필수: xr, just, duckdb, jq.  선택: fzf(tail pick), bat(script 강조).
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -27,6 +28,7 @@ tail id="latest":
     set -euo pipefail
     t='{{id}}'
     if [ "$t" = pick ]; then
+      command -v fzf >/dev/null || { echo "pick에는 fzf가 필요하다" >&2; exit 1; }
       t=$(xr ps -a --json | jq -r '.data[] | select(.log) | [.exec_id, (.command|tostring|.[0:120])] | @tsv' | fzf --delimiter='\t' --with-nth=2.. | cut -f1)
     fi
     p=$(xr log-path "$t")
@@ -119,32 +121,31 @@ init:
     done
     echo "initialized $XR_HOME"
 
-# 읽기 전용 점검
+# 읽기 전용 점검. 종료 코드 1 = 필수 항목 실패
 doctor:
     #!/usr/bin/env bash
     set -uo pipefail
-    ok() { printf '  ok    %s\n' "$1"; }; bad() { printf '  FAIL  %s\n' "$1"; fail=1; }; fail=0
-    command -v xr >/dev/null && ok "xr: $(command -v xr) ($(xr --version))" || bad "xr가 PATH에 없다"
-    command -v duckdb >/dev/null && ok "duckdb: $(duckdb --version 2>/dev/null | head -1)" || bad "duckdb가 PATH에 없다"
-    s=~/.claude/settings.json
-    for h in "PreToolUse:xr hook pre" "PostToolUse:xr hook post" "PostToolUseFailure:xr hook post" "SessionStart:xr hook session-start"; do
-      ev=${h%%:*}; cmd=${h#*:}
-      jq -e --arg ev "$ev" --arg c "$cmd" '.hooks[$ev][]?.hooks[]? | select(.command | contains($c))' "$s" >/dev/null && ok "hook $ev → $cmd" || bad "hook 미등록: $ev → $cmd"
-    done
-    grep -q 'xr_begin' ~/session-tools/run-long && ok "run-long가 xr begin을 부른다" || bad "run-long에 xr 연동이 없다"
-    [ -w spool ] && ok "spool 쓰기 가능" || bad "spool에 쓸 수 없다"
+    ok() { printf '  ok    %s\n' "$1"; }; warn() { printf '  warn  %s\n' "$1"; }; bad() { printf '  FAIL  %s\n' "$1"; fail=1; }; fail=0
+    for t in xr just duckdb jq; do command -v $t >/dev/null && ok "$t: $(command -v $t)" || bad "$t가 PATH에 없다"; done
+    for t in fzf bat; do command -v $t >/dev/null && ok "$t: $(command -v $t) (선택)" || warn "$t 없음 (선택)"; done
+    xr hooks status | sed 's/^/        /'; xr hooks status >/dev/null && ok "Claude Code hook 등록됨" || warn "hook 미등록: xr hooks install (A단계 기록 안 됨)"
+    [ -w spool ] && ok "spool 쓰기 가능: $XR_HOME/spool" || bad "spool에 쓸 수 없다"
     today=$(date +%F); pending=0
     for f in spool/2*.jsonl; do [ -e "$f" ] || continue; d=$(basename "$f" .jsonl); [[ "$d" < "$today" ]] && pending=$((pending+1)); done
-    [ "$pending" -eq 0 ] && ok "정리 대기 날짜 없음" || printf '  warn  정리 안 된 지난 날짜 %s개 (just compact)\n' "$pending"
-    n=$({{db}} -list -noheader -c "SELECT count(*) FROM execs" 2>&1) && ok "뷰 바인딩, 실행 기록 $n건" || bad "뷰 오류: $n"
+    [ "$pending" -eq 0 ] && ok "정리 대기 날짜 없음" || warn "정리 안 된 지난 날짜 ${pending}개 (xj compact)"
+    n=$({{db}} -list -noheader -c "SELECT count(*) FROM execs" 2>&1) && ok "뷰 바인딩, 실행 기록 ${n}건" || bad "뷰 오류: $n"
     ok "실행 중 B단계 $(xr count)건"
-    if [ -s hook-errors.log ]; then printf '  warn  hook 오류 %s줄, 마지막:\n' "$(wc -l < hook-errors.log | tr -d ' ')"; tail -3 hook-errors.log | sed 's/^/        /'; else ok "hook 오류 없음"; fi
+    if [ -s hook-errors.log ]; then warn "hook 오류 $(wc -l < hook-errors.log | tr -d ' ')줄, 마지막:"; tail -3 hook-errors.log | sed 's/^/        /'; else ok "hook 오류 없음"; fi
     exit $fail
 
-# A단계 실행의 출력(세션 메타DB exec_events에서). 먼저 select-claude-session index로 갱신한다
+# A단계 실행의 출력. Claude Code 대화 기록(~/.claude/projects/*/<session>.jsonl)에서 tool_use_id로 찾는다
 output id="latest":
     #!/usr/bin/env bash
     set -euo pipefail
-    tu=$({{db}} -list -noheader -c "SELECT coalesce(tool_use_id, '') FROM all_exec_command WHERE exec_id = {{replace(pick, '{ID}', id)}}")
-    [ -n "$tu" ] || { echo "tool_use_id가 없다(B단계면 xj log를 쓴다)" >&2; exit 1; }
-    sqlite3 ~/claude-session-info.sqlite3 "SELECT output FROM exec_events WHERE call_id = '$tu'" | grep . || echo "exec_events에 아직 없다: select-claude-session index 후 다시" >&2
+    row=$({{db}} -list -separator $'\t' -noheader -c "SELECT coalesce(tool_use_id, ''), coalesce(session_id, '') FROM all_exec_command WHERE exec_id = {{replace(pick, '{ID}', id)}}")
+    tu=${row%%$'\t'*}; sid=${row#*$'\t'}
+    [ -n "$tu" ] || { echo "tool_use_id가 없다 (B단계는 xj log)" >&2; exit 1; }
+    projects=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
+    f=$(ls "$projects"/*/"$sid".jsonl 2>/dev/null | head -1)
+    [ -n "$f" ] || { echo "대화 기록을 찾지 못했다: $projects/*/$sid.jsonl" >&2; exit 1; }
+    grep -F "\"tool_use_id\":\"$tu\"" "$f" | jq -r --arg tu "$tu" 'select(.type == "user") | .message.content[]? | select(.type == "tool_result" and .tool_use_id == $tu) | .content | if type == "string" then . else (map(.text? // "") | join("\n")) end'

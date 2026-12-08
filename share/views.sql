@@ -52,13 +52,13 @@ FROM all_exec_command c
 LEFT JOIN exec_state_latest s USING (exec_id)
 LEFT JOIN (SELECT exec_id, any_value(path) AS path FROM all_log GROUP BY exec_id) l USING (exec_id);
 
--- B단계 실행을 그것을 띄운 A단계 Bash 호출에 잇는다 (같은 세션, run-long 호출, 시작 시각이 A 실행 구간 안)
+-- B단계 실행을 그것을 띄운 A단계 Bash 호출에 잇는다 (같은 세션, xr run 또는 run-long 같은 감독 명령 호출, 시작 시각이 A 실행 구간 안)
 CREATE OR REPLACE TEMP VIEW exec_parent AS
 SELECT b.exec_id, a.exec_id AS parent_exec_id, a.tool_use_id AS parent_tool_use_id
 FROM all_exec_command b
 JOIN all_exec_command a
   ON a.tier = 'A' AND b.tier = 'B' AND a.session_id = b.session_id
- AND a.command LIKE '%run-long%'
+ AND (a.command LIKE '%xr run%' OR a.command LIKE '%run-long%')
  AND b.started_at >= a.started_at
  AND b.started_at <= coalesce((SELECT max(ts) FROM exec_status s WHERE s.exec_id = a.exec_id AND s.state <> 'running'), now())
 QUALIFY row_number() OVER (PARTITION BY b.exec_id ORDER BY a.started_at DESC) = 1;

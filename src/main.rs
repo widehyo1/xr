@@ -87,6 +87,34 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// 명령을 감독하며 실행한다: 로그 파일, 전체 상한, 프로세스 그룹 정리, 시작·종료 기록
+    Run {
+        /// 전체 상한(초). 넘으면 프로세스 그룹을 종료하고 124로 끝난다
+        #[arg(long)]
+        limit: Option<f64>,
+        /// SIGTERM 뒤 SIGKILL까지 기다리는 시간(초)
+        #[arg(long, default_value_t = 10.0)]
+        grace: f64,
+        /// 로그 경로 (기본: ~/.xr/logs/<exec_id>.log). 이미 있으면 거부한다
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// 실행 사유
+        #[arg(long)]
+        detail: Option<String>,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Claude Code settings.json에 xr hook을 등록·해제·점검한다
+    Hooks {
+        /// install | uninstall | status
+        action: String,
+        /// 설정 파일 (기본: ~/.claude/settings.json)
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        /// hook이 부를 xr 경로 (기본: 지금 실행 중인 xr)
+        #[arg(long)]
+        bin: Option<PathBuf>,
+    },
     /// 저장소 디렉터리와 빈 placeholder를 만든다
     Init,
 }
@@ -188,7 +216,13 @@ fn agent_name() -> &'static str {
 }
 
 fn pid_alive(pid: i32) -> bool {
-    pid > 0 && unsafe { libc::kill(pid, 0) == 0 || *libc::__error() == libc::EPERM }
+    if pid <= 0 {
+        return false;
+    }
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// 프로세스 시작 시각(ps lstart). PID 재사용을 구분하는 데 쓴다.
@@ -594,9 +628,16 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 fn begin(pid: Option<i32>, log: Option<PathBuf>, detail: Option<String>, argv: Vec<String>) -> Result<()> {
+    let pid = pid.unwrap_or_else(|| unsafe { libc::getppid() });
+    let (exec_id, log) = begin_inner(pid, log, detail, &argv)?;
+    println!("{exec_id}\t{}", log.display());
+    Ok(())
+}
+
+/// B단계 시작 기록. 감독 프로세스 pid를 registry에 남긴다. (exec_id, 로그 경로)
+fn begin_inner(pid: i32, log: Option<PathBuf>, detail: Option<String>, argv: &[String]) -> Result<(String, PathBuf)> {
     let r = ensure_dirs()?;
     let exec_id = new_id();
-    let pid = pid.unwrap_or_else(|| unsafe { libc::getppid() });
     let pgid = unsafe { libc::getpgid(pid) };
     let cwd = std::env::current_dir()?;
     let log = match log {
@@ -605,7 +646,7 @@ fn begin(pid: Option<i32>, log: Option<PathBuf>, detail: Option<String>, argv: V
         None => r.join("logs").join(format!("{exec_id}.log")),
     };
     let started = now_ts();
-    let command = shell_join(&argv);
+    let command = shell_join(argv);
     let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
     let entry = json!({
         "exec_id": exec_id, "tier": "B", "pid": pid, "pid_start": pid_start(pid), "cwd": cwd,
@@ -624,10 +665,213 @@ fn begin(pid: Option<i32>, log: Option<PathBuf>, detail: Option<String>, argv: V
     append(obj(json!({"type": "log", "ts": started, "exec_id": exec_id, "path": log, "stream": "combined"})))?;
     append(obj(json!({"type": "status", "ts": started, "exec_id": exec_id, "state": "running", "detail": detail})))?;
     let mut found = Vec::new();
-    detect_argv(&argv, &cwd, &mut found);
+    detect_argv(argv, &cwd, &mut found);
     record_scripts(&exec_id, found)?;
-    println!("{exec_id}\t{}", log.display());
-    Ok(())
+    Ok((exec_id, log))
+}
+
+// ---------- xr run: 이식 가능한 감독 실행 ----------
+
+static CAUGHT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    CAUGHT.store(sig, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn group_alive(pgid: i32) -> bool {
+    unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+/// 프로세스 그룹에 SIGTERM, grace 뒤에도 남으면 SIGKILL.
+fn stop_group(pgid: i32, grace: Duration) {
+    if !group_alive(pgid) {
+        return;
+    }
+    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    let until = SystemTime::now() + grace;
+    while group_alive(pgid) && SystemTime::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if group_alive(pgid) {
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+}
+
+fn run(limit: Option<f64>, grace: f64, log: Option<PathBuf>, detail: Option<String>, argv: Vec<String>) -> Result<i32> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    if let Some(l) = limit
+        && !(l > 0.0 && l.is_finite())
+    {
+        bail!("--limit는 0보다 큰 초 단위 값이다");
+    }
+    if let Some(p) = &log
+        && p.exists()
+    {
+        bail!("로그가 이미 있다: {}", p.display());
+    }
+    let me = std::process::id() as i32;
+    let (exec_id, log) = begin_inner(me, log, detail, &argv)?;
+    let file = OpenOptions::new().create_new(true).append(true).mode(0o600).open(&log);
+    let file = match file {
+        Ok(f) => f,
+        Err(e) => {
+            end(&exec_id, "failed", Some(2), Some(format!("log open failed: {e}")))?;
+            bail!("로그를 만들 수 없다 {}: {e}", log.display());
+        }
+    };
+    eprintln!("xr: exec_id={exec_id} log={}", log.display());
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+    }
+    // macOS: 실행 중 잠자기 방지 (있을 때만)
+    let awake = Path::new("/usr/bin/caffeinate")
+        .exists()
+        .then(|| Command::new("/usr/bin/caffeinate").args(["-i", "-w", &me.to_string()]).spawn().ok())
+        .flatten();
+    let started = SystemTime::now();
+    let spawned = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .env("XR_EXEC_ID", &exec_id)
+        .process_group(0)
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            end(&exec_id, "failed", Some(127), Some(format!("not started: {e}")))?;
+            eprintln!("xr: 실행 실패: {e}");
+            return Ok(127);
+        }
+    };
+    let pgid = child.id() as i32;
+    let grace = Duration::from_secs_f64(grace.max(0.0));
+    let (code, state, detail) = loop {
+        let sig = CAUGHT.load(std::sync::atomic::Ordering::SeqCst);
+        if sig != 0 {
+            stop_group(pgid, grace);
+            let _ = child.wait();
+            break (128 + sig, "killed", format!("signal {sig}"));
+        }
+        if let Some(status) = child.try_wait()? {
+            stop_group(pgid, grace); // 남은 자식 정리
+            let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+            break (code, if code == 0 { "succeeded" } else { "failed" }, "exited".to_string());
+        }
+        if limit.is_some_and(|l| started.elapsed().unwrap_or_default().as_secs_f64() >= l) {
+            stop_group(pgid, grace);
+            let _ = child.wait();
+            break (124, "killed", "time limit".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    if let Some(mut a) = awake {
+        let _ = a.kill();
+        let _ = a.wait();
+    }
+    end(&exec_id, state, Some(code as i64), Some(detail.clone()))?;
+    eprintln!(
+        "xr: {state} ({detail}) code={code} elapsed={:.1}s log={}",
+        started.elapsed().unwrap_or_default().as_secs_f64(),
+        log.display()
+    );
+    Ok(code)
+}
+
+// ---------- xr hooks: Claude Code 설정 등록 ----------
+
+const HOOKS: &[(&str, Option<&str>, &str)] = &[
+    ("PreToolUse", Some("Bash"), "hook pre"),
+    ("PostToolUse", Some("Bash"), "hook post"),
+    ("PostToolUseFailure", Some("Bash"), "hook post"),
+    ("SessionStart", None, "hook session-start"),
+];
+
+fn is_xr_hook(entry: &Value, phase: &str) -> bool {
+    entry["hooks"].as_array().is_some_and(|hs| {
+        hs.iter().any(|h| {
+            h["command"].as_str().is_some_and(|c| {
+                let mut parts = c.split_whitespace();
+                parts.next().is_some_and(|b| base(b) == "xr") && parts.collect::<Vec<_>>().join(" ") == phase
+            })
+        })
+    })
+}
+
+fn hooks(action: &str, settings: Option<PathBuf>, bin: Option<PathBuf>) -> Result<i32> {
+    let path = settings.unwrap_or_else(|| home().join(".claude/settings.json"));
+    let bin = match bin {
+        Some(b) => b,
+        None => std::env::current_exe()?,
+    };
+    let mut doc: Value = match fs::read(&path) {
+        Ok(b) => serde_json::from_slice(&b).with_context(|| format!("JSON 파싱 실패: {}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.into()),
+    };
+    let present = |doc: &Value, ev: &str, phase: &str| {
+        doc["hooks"][ev].as_array().is_some_and(|a| a.iter().any(|e| is_xr_hook(e, phase)))
+    };
+    match action {
+        "status" => {
+            let mut missing = 0;
+            for (ev, _, phase) in HOOKS {
+                let ok = present(&doc, ev, phase);
+                missing += usize::from(!ok);
+                println!("{} {ev:<20} xr {phase}", if ok { "ok     " } else { "missing" });
+            }
+            return Ok(i32::from(missing > 0));
+        }
+        "install" | "uninstall" => {}
+        _ => bail!("action은 install | uninstall | status 가운데 하나다"),
+    }
+    if !doc.is_object() {
+        bail!("{}의 최상위가 객체가 아니다", path.display());
+    }
+    let mut changed = 0;
+    for (ev, matcher, phase) in HOOKS {
+        let list = doc["hooks"][*ev].as_array().cloned().unwrap_or_default();
+        let has = list.iter().any(|e| is_xr_hook(e, phase));
+        let new_list: Vec<Value> = if action == "install" {
+            if has {
+                continue;
+            }
+            let mut entry = json!({"hooks": [{"type": "command", "command": format!("{} {phase}", bin.display()), "timeout": 5}]});
+            if let Some(m) = matcher {
+                entry["matcher"] = json!(m);
+            }
+            list.into_iter().chain([entry]).collect()
+        } else {
+            if !has {
+                continue;
+            }
+            list.into_iter().filter(|e| !is_xr_hook(e, phase)).collect()
+        };
+        if doc.get("hooks").is_none_or(|h| !h.is_object()) {
+            doc["hooks"] = json!({});
+        }
+        doc["hooks"][*ev] = Value::Array(new_list);
+        changed += 1;
+        println!("{action} {ev} → {} {phase}", bin.display());
+    }
+    if changed == 0 {
+        println!("변경 없음: {}", path.display());
+        return Ok(0);
+    }
+    if path.exists() {
+        let backup = path.with_extension(format!("json.bak-xr-{}", chrono::Local::now().format("%Y%m%d%H%M%S")));
+        fs::copy(&path, &backup)?;
+        println!("백업: {}", backup.display());
+    } else if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.xr-tmp");
+    let mut bytes = serde_json::to_vec_pretty(&doc)?;
+    bytes.push(b'\n');
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, &path)?;
+    Ok(0)
 }
 
 fn end(exec_id: &str, state: &str, exit_code: Option<i64>, detail: Option<String>) -> Result<()> {
@@ -882,6 +1126,8 @@ fn main() {
         Cmd::Count => count(),
         Cmd::LogPath { target } => log_path(&target),
         Cmd::Gc { keep_days, json } => gc(keep_days, json),
+        Cmd::Run { limit, grace, log, detail, argv } => run(limit, grace, log, detail, argv).map(|c| std::process::exit(c)),
+        Cmd::Hooks { action, settings, bin } => hooks(&action, settings, bin).map(|c| std::process::exit(c)),
         Cmd::Init => ensure_dirs().map(|r| println!("{}", r.display())),
     };
     if let Err(err) = result {
@@ -895,5 +1141,79 @@ fn main() {
         }
         eprintln!("xr: {err:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_secret_keys_and_values() {
+        assert_eq!(mask_value("GITHUB_TOKEN", "abc"), "***");
+        assert_eq!(mask_value("AWS_SECRET_ACCESS_KEY", "abc"), "***");
+        assert_eq!(mask_value("PLAIN", "ghp_abcdef"), "***");
+        assert_eq!(mask_value("DATABASE_URL", "postgres://me:pw@host/db"), "postgres://me:***@host/db");
+        assert_eq!(mask_value("HOME", "/Users/me"), "/Users/me");
+        assert_eq!(mask_value("CLAUDE_CODE_SESSION_ID", "s-1"), "s-1");
+    }
+
+    #[test]
+    fn splits_shell_words() {
+        assert_eq!(words("a 'b c' && d|e"), ["a", "b c", ";", ";", "d", ";", "e"]);
+        assert_eq!(words(r#"echo "x y" \; z"#), ["echo", "x y", ";", "z"]);
+    }
+
+    #[test]
+    fn joins_argv_with_quotes() {
+        assert_eq!(shell_join(&["sh".into(), "-c".into(), "echo 'hi'".into()]), r#"sh -c 'echo '\''hi'\'''"#);
+    }
+
+    #[test]
+    fn parses_exit_code() {
+        assert_eq!(exit_code_in("Exit code 2\nboom"), Some(2));
+        assert_eq!(exit_code_in("nothing"), None);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xr-unit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn detects_heredoc_and_script_files() {
+        let dir = scratch("detect");
+        fs::write(dir.join("job.py"), "print(1)\n").unwrap();
+        fs::write(dir.join("run.sh"), "echo run\n").unwrap();
+        let mut found = Vec::new();
+        detect("cd x && python3 - <<'EOF'\nprint(2)\nEOF\npython3 job.py; bash ./run.sh --flag", &dir, &mut found);
+        let kinds: Vec<_> = found.iter().map(|f| (f.kind, f.interpreter.clone())).collect();
+        assert_eq!(kinds[0], ("heredoc", Some("python3".into())));
+        assert_eq!(found[0].content, b"print(2)\n");
+        assert!(found.iter().any(|f| f.kind == "file" && f.path.as_deref().is_some_and(|p| p.ends_with("job.py"))));
+        assert!(found.iter().any(|f| f.kind == "file" && f.path.as_deref().is_some_and(|p| p.ends_with("run.sh"))));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn detects_inline_code_in_argv() {
+        let dir = scratch("argv");
+        let mut found = Vec::new();
+        detect_argv(&["bash".into(), "-c".into(), "echo hi".into()], &dir, &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "inline");
+        assert_eq!(found[0].content, b"echo hi");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recognizes_xr_hook_entries() {
+        let e = json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "~/.cargo/bin/xr hook pre"}]});
+        assert!(is_xr_hook(&e, "hook pre"));
+        assert!(!is_xr_hook(&e, "hook post"));
+        let other = json!({"hooks": [{"type": "command", "command": "jq -c . >> log"}]});
+        assert!(!is_xr_hook(&other, "hook pre"));
     }
 }
