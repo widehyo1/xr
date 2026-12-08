@@ -6,7 +6,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 export XR_HOME := justfile_directory()
-tables := "exec_command environ exec_status script exec_script log log_stat"
+tables := "exec_command environ exec_status script exec_script log log_stat turn"
 db := "duckdb -no-agent -init /dev/null :memory: -cmd '.read spool.sql' -cmd '.read views.sql'"
 pick := "(SELECT exec_id FROM all_exec_command WHERE '{ID}' = 'latest' OR exec_id LIKE '{ID}%' ORDER BY started_at DESC LIMIT 1)"
 
@@ -76,7 +76,19 @@ script id="latest":
       $viewer "scripts/$sha"; [ -n "$(tail -c1 "scripts/$sha")" ] && echo
     done
 
-# duckdb SQL 직접 실행. 뷰: execs, exec_command, exec_status, exec_state_latest, script, log
+# 최근 작업 단위(사용자 발화 1회): 벽시계 시간, 실행 수·시간, 실패, 가려진 실패
+turns n="20":
+    @{{db}} -c "SELECT left(session_id, 8) AS session, turn_seq AS turn, strftime(started_at, '%m-%d %H:%M') AS started, wall_s, execs, exec_s, failed, hidden_failures AS hidden, stdout_bytes AS out_bytes FROM turns ORDER BY started_at DESC LIMIT {{n}}"
+
+# 명령 지문별 통계. by: total_s | n | failed | hidden_failures | p90_s
+fp n="20" by="total_s":
+    @{{db}} -c "SELECT cmd_fp, n, total_s, p50_s, p90_s, failed, hidden_failures AS hidden, masked, left(cmd_norm, 80) AS shape FROM fp_stats ORDER BY {{by}} DESC LIMIT {{n}}"
+
+# 성공으로 기록됐지만 오류 문구가 있는 실행(가려진 실패 후보)
+hidden n="20":
+    @{{db}} -c "SELECT exec_id, strftime(started_at, '%m-%d %H:%M:%S') AS started, error_class, error_stream, left(error_line, 60) AS line, left(replace(command, chr(10), ' ⏎ '), 60) AS command FROM exec_metrics WHERE hidden_failure ORDER BY started_at DESC LIMIT {{n}}"
+
+# duckdb SQL 직접 실행. 뷰: execs, exec_command, exec_status, exec_state_latest, script, log, exec_metrics, turns, fp_stats
 sql query:
     @{{db}} -c "{{query}}"
 
@@ -113,9 +125,9 @@ init:
     #!/usr/bin/env bash
     set -euo pipefail
     xr init >/dev/null
+    # placeholder는 빈 스키마라 매번 다시 쓴다(열이 늘어도 뷰가 바인딩되게)
     for t in {{tables}}; do
       p="parquet/$t/date=0000-00-00/data.parquet"
-      [ -e "$p" ] && continue
       mkdir -p "$(dirname "$p")"
       duckdb -no-agent -init /dev/null :memory: -cmd '.read spool.sql' -c "COPY (SELECT * EXCLUDE (filename) FROM spool_$t WHERE false) TO '$p' (FORMAT parquet)"
     done

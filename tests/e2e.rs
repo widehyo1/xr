@@ -152,6 +152,47 @@ fn hooks_install_is_idempotent_and_reversible() {
     assert_eq!(doc["hooks"]["PreToolUse"].as_array().unwrap().len(), 0);
 }
 
+#[test]
+fn hook_records_turn_fingerprint_and_hidden_error() {
+    let h = home("metrics");
+    let prompt = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s9","cwd":"/tmp","prompt":"안녕 xr"}"#;
+    assert!(xr(&h, &["hook", "prompt"], Some(prompt)).status.success());
+    assert!(xr(&h, &["hook", "prompt"], Some(prompt)).status.success());
+    let pre = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"toolu_9","session_id":"s9","cwd":"/tmp","tool_input":{"command":"cd /tmp && make build 2>&1 | tail -5"}}"#;
+    let post = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"toolu_9","session_id":"s9","duration_ms":12,"tool_response":{"stdout":"cc: error\nmake: foo.c: No such file or directory\n","stderr":"","interrupted":false}}"#;
+    assert!(xr(&h, &["hook", "pre"], Some(pre)).status.success());
+    assert!(xr(&h, &["hook", "post"], Some(post)).status.success());
+    assert!(xr(&h, &["hook", "stop"], Some(r#"{"hook_event_name":"Stop","session_id":"s9","cwd":"/tmp"}"#)).status.success());
+    let ev = events(&h);
+    let turns: Vec<&Value> = ev.iter().filter(|e| e["type"] == "turn").collect();
+    assert_eq!(turns.iter().map(|t| (t["phase"].as_str().unwrap(), t["turn_seq"].as_u64().unwrap())).collect::<Vec<_>>(), [("start", 1), ("start", 2), ("end", 2)]);
+    assert_eq!(turns[0]["prompt_chars"], 5);
+    assert!(turns.iter().all(|t| t.get("prompt").is_none()), "발화 내용은 저장하지 않는다");
+    let cmd = ev.iter().find(|e| e["type"] == "command").unwrap();
+    assert_eq!(cmd["cmd_norm"], "cd <path> && make build 2>&1 | tail <n>");
+    assert_eq!((cmd["cmd_head"].as_str(), cmd["exit_masked"].as_bool(), cmd["turn_seq"].as_u64()), (Some("make"), Some(true), Some(2)));
+    assert_eq!(cmd["turn_id"], turns[1]["turn_id"]);
+    assert_eq!(cmd["cmd_fp"].as_str().unwrap().len(), 16);
+    let done = ev.iter().find(|e| e["type"] == "status" && e["state"] == "succeeded").unwrap();
+    assert_eq!((done["error_class"].as_str(), done["error_stream"].as_str()), (Some("path_missing"), Some("stdout")));
+    assert_eq!(done["error_line"], "make: foo.c: No such file or directory");
+    assert_eq!((done["stdout_bytes"].as_u64(), done["stderr_bytes"].as_u64()), (Some(49), Some(0)));
+    // 읽기 명령의 stdout은 내용일 뿐이다
+    let pre = r#"{"tool_name":"Bash","tool_use_id":"toolu_10","session_id":"s9","cwd":"/tmp","tool_input":{"command":"cat notes.md"}}"#;
+    let post = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"toolu_10","tool_response":{"stdout":"KeyError 설명\n","stderr":""}}"#;
+    assert!(xr(&h, &["hook", "pre"], Some(pre)).status.success());
+    assert!(xr(&h, &["hook", "post"], Some(post)).status.success());
+    let last = events(&h).into_iter().rfind(|e| e["type"] == "status").unwrap();
+    assert!(last["error_class"].is_null());
+    // 읽기 명령이라도 도구가 직접 낸 오류 줄은 잡는다
+    let pre = r#"{"tool_name":"Bash","tool_use_id":"toolu_11","session_id":"s9","cwd":"/tmp","tool_input":{"command":"ls /nope 2>&1 | tail -1"}}"#;
+    let post = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"toolu_11","tool_response":{"stdout":"ls: /nope: No such file or directory\n","stderr":""}}"#;
+    assert!(xr(&h, &["hook", "pre"], Some(pre)).status.success());
+    assert!(xr(&h, &["hook", "post"], Some(post)).status.success());
+    let last = events(&h).into_iter().rfind(|e| e["type"] == "status").unwrap();
+    assert_eq!(last["error_class"], "path_missing");
+}
+
 fn begin_id(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap().trim().split_once('\t').unwrap().0.to_string()
 }

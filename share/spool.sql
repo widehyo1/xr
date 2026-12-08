@@ -11,7 +11,10 @@ SELECT j->>'exec_id' AS exec_id, j->>'tier' AS tier, j->>'tool_use_id' AS tool_u
        j->>'environ_sha256' AS environ_sha256, j->>'environ_source' AS environ_source,
        CAST(j->>'pid' AS INTEGER) AS pid, CAST(j->>'pgid' AS INTEGER) AS pgid,
        CAST(j->>'run_in_background' AS BOOLEAN) AS run_in_background,
-       j->>'description' AS description, CAST(j->>'ts' AS TIMESTAMPTZ) AS started_at, filename
+       j->>'description' AS description, CAST(j->>'ts' AS TIMESTAMPTZ) AS started_at,
+       j->>'agent_id' AS agent_id, CAST(j->>'turn_seq' AS INTEGER) AS turn_seq, j->>'turn_id' AS turn_id,
+       j->>'cmd_fp' AS cmd_fp, j->>'cmd_norm' AS cmd_norm, j->>'cmd_head' AS cmd_head,
+       CAST(j->>'exit_masked' AS BOOLEAN) AS exit_masked, filename
 FROM raw WHERE j->>'type' = 'command';
 
 CREATE OR REPLACE TEMP VIEW spool_environ AS
@@ -22,8 +25,16 @@ FROM raw WHERE j->>'type' = 'env';
 CREATE OR REPLACE TEMP VIEW spool_exec_status AS
 SELECT j->>'exec_id' AS exec_id, CAST(j->>'ts' AS TIMESTAMPTZ) AS ts, j->>'state' AS state,
        CAST(j->>'exit_code' AS INTEGER) AS exit_code, j->>'detail' AS detail,
-       CAST(j->>'duration_ms' AS BIGINT) AS duration_ms, j->>'background_task_id' AS background_task_id, filename
+       CAST(j->>'duration_ms' AS BIGINT) AS duration_ms, j->>'background_task_id' AS background_task_id,
+       CAST(j->>'stdout_bytes' AS BIGINT) AS stdout_bytes, CAST(j->>'stderr_bytes' AS BIGINT) AS stderr_bytes,
+       j->>'error_class' AS error_class, j->>'error_stream' AS error_stream, j->>'error_line' AS error_line, filename
 FROM raw WHERE j->>'type' = 'status';
+
+CREATE OR REPLACE TEMP VIEW spool_turn AS
+SELECT j->>'turn_id' AS turn_id, j->>'session_id' AS session_id, CAST(j->>'turn_seq' AS INTEGER) AS turn_seq,
+       j->>'phase' AS phase, j->>'cwd' AS cwd, CAST(j->>'prompt_chars' AS BIGINT) AS prompt_chars,
+       CAST(j->>'ts' AS TIMESTAMPTZ) AS ts, filename
+FROM raw WHERE j->>'type' = 'turn';
 
 CREATE OR REPLACE TEMP VIEW spool_script AS
 SELECT j->>'sha256' AS sha256, CAST(j->>'size' AS BIGINT) AS size, j->>'first_path' AS first_path,

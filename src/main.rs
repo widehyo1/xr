@@ -20,9 +20,13 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const SCHEMA: u64 = 1;
+const SCHEMA: u64 = 2;
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 const A_STALE_SECS: u64 = 24 * 3600;
+const TURN_STALE_SECS: u64 = 7 * 24 * 3600;
+const NORM_MAX_CHARS: usize = 400;
+const SCAN_HEAD_BYTES: usize = 32 * 1024;
+const SCAN_TAIL_BYTES: usize = 16 * 1024;
 
 #[derive(Parser)]
 #[command(name = "xr", version, about = "에이전트 실행 메타정보 기록기")]
@@ -35,7 +39,7 @@ struct Cli {
 enum Cmd {
     /// Claude Code hook 입력(stdin JSON)을 기록한다. 항상 종료 코드 0
     Hook {
-        /// pre | post | session-start
+        /// pre | post | session-start | prompt | stop
         phase: String,
     },
     /// B단계 실행 시작을 기록하고 "exec_id<TAB>로그경로"를 출력한다
@@ -147,7 +151,7 @@ fn today() -> String {
 
 fn ensure_dirs() -> Result<PathBuf> {
     let r = root();
-    for sub in ["spool", "spool/done", "scripts", "env", "logs", "run/a", "run/b"] {
+    for sub in ["spool", "spool/done", "scripts", "env", "logs", "run/a", "run/b", "run/turn"] {
         let dir = r.join(sub);
         if !dir.is_dir() {
             fs::create_dir_all(&dir).with_context(|| format!("mkdir {}", dir.display()))?;
@@ -499,6 +503,405 @@ fn shell_join(argv: &[String]) -> String {
         .join(" ")
 }
 
+// ---------- 계측: 명령 지문, 종료 코드 가림, 오류 분류, 작업 단위 ----------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Word { text: String, quoted: bool },
+    Op(&'static str),
+}
+
+/// heredoc 본문을 지운다. 본문은 실행마다 달라 지문을 흩뜨린다(내용은 exec_script에 따로 남는다).
+fn strip_heredocs(cmd: &str) -> String {
+    let lines: Vec<&str> = cmd.split('\n').collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(cap) = heredoc_start().captures(line) {
+            let tag = cap.get(1).or(cap.get(2)).or(cap.get(3)).unwrap().as_str();
+            if let Some(len) = lines[i + 1..].iter().position(|l| l.trim() == tag) {
+                let m = cap.get(0).unwrap();
+                out.push(format!("{}<<HEREDOC{}", &line[..m.start()], &line[m.end()..]));
+                i += len + 2;
+                continue;
+            }
+        }
+        out.push(line.to_string());
+        i += 1;
+    }
+    out.join("\n")
+}
+
+/// 셸 명령을 단어와 연산자(`;` `|` `||` `&&` `&`)로 나눈다. 따옴표와 `$( )` 안은 한 단어로 둔다.
+fn lex(cmd: &str) -> Vec<Tok> {
+    fn flush(out: &mut Vec<Tok>, cur: &mut String, started: &mut bool, quoted: &mut bool) {
+        if *started {
+            out.push(Tok::Word { text: std::mem::take(cur), quoted: *quoted });
+        }
+        *started = false;
+        *quoted = false;
+    }
+    fn op(out: &mut Vec<Tok>, name: &'static str) {
+        // 빈 구간을 만들지 않는다: 맨 앞이나 연산자 바로 뒤의 `;`는 버린다
+        if name == ";" && !matches!(out.last(), Some(Tok::Word { .. })) {
+            return;
+        }
+        out.push(Tok::Op(name));
+    }
+    let cs: Vec<char> = cmd.chars().collect();
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    let (mut started, mut quoted, mut depth) = (false, false, 0usize);
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        let next = cs.get(i + 1).copied();
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' && next.is_some() {
+                i += 1;
+                cur.push(cs[i]);
+            } else {
+                cur.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                started = true;
+                quoted = true;
+            }
+            '\\' => {
+                if let Some(n) = next {
+                    i += 1;
+                    if n != '\n' {
+                        cur.push(n);
+                        started = true;
+                    }
+                }
+            }
+            '$' if next == Some('(') => {
+                depth += 1;
+                cur.push_str("$(");
+                started = true;
+                i += 1;
+            }
+            '(' if depth > 0 => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                cur.push(c);
+            }
+            _ if depth > 0 => cur.push(c),
+            '#' if !started => {
+                while i + 1 < cs.len() && cs[i + 1] != '\n' {
+                    i += 1;
+                }
+            }
+            ' ' | '\t' | '(' | ')' => flush(&mut out, &mut cur, &mut started, &mut quoted),
+            '\n' | ';' => {
+                flush(&mut out, &mut cur, &mut started, &mut quoted);
+                op(&mut out, ";");
+            }
+            '|' => {
+                flush(&mut out, &mut cur, &mut started, &mut quoted);
+                if next == Some('|') {
+                    op(&mut out, "||");
+                    i += 1;
+                } else {
+                    op(&mut out, "|");
+                    if next == Some('&') {
+                        i += 1;
+                    }
+                }
+            }
+            '&' if next == Some('&') => {
+                flush(&mut out, &mut cur, &mut started, &mut quoted);
+                op(&mut out, "&&");
+                i += 1;
+            }
+            // 2>&1, >&2, &>file 같은 방향 전환은 단어의 일부다
+            '&' if cur.ends_with('>') || cur.ends_with('<') || next == Some('>') => {
+                cur.push(c);
+                started = true;
+            }
+            '&' => {
+                flush(&mut out, &mut cur, &mut started, &mut quoted);
+                op(&mut out, "&");
+            }
+            _ => {
+                cur.push(c);
+                started = true;
+            }
+        }
+        i += 1;
+    }
+    flush(&mut out, &mut cur, &mut started, &mut quoted);
+    while matches!(out.last(), Some(Tok::Op(_))) {
+        out.pop();
+    }
+    out
+}
+
+fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).unwrap())
+}
+
+fn assignment_key(word: &str) -> Option<&str> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    re(&RE, r"^([A-Za-z_][A-Za-z0-9_]*)=").captures(word).map(|c| c.get(1).unwrap().as_str())
+}
+
+/// 명령 이름 뒤의 단어를 자리표시자로 바꾼다. `bare`는 이 구간에서 그대로 남긴 맨 단어 수다.
+fn classify_word(text: &str, quoted: bool, bare: &mut usize) -> String {
+    static REDIRECT: OnceLock<Regex> = OnceLock::new();
+    static NUMBER: OnceLock<Regex> = OnceLock::new();
+    static EXT: OnceLock<Regex> = OnceLock::new();
+    static HEX: OnceLock<Regex> = OnceLock::new();
+    static PLAIN: OnceLock<Regex> = OnceLock::new();
+    if text == "<<HEREDOC" || text == "-" || text == "--" {
+        return text.to_string();
+    }
+    if let Some(cap) = re(&REDIRECT, r"^(\d*(?:&>>?|>>?|<)(?:&\d+)?)(.*)$").captures(text) {
+        let rest = cap.get(2).unwrap().as_str();
+        return format!("{}{}", &cap[1], if rest.is_empty() { "" } else { "<path>" });
+    }
+    if text.starts_with('-') && text.len() > 1 {
+        if re(&NUMBER, r"^-?\d+(\.\d+)?[A-Za-z%]{0,2}$").is_match(text) {
+            return "<n>".into();
+        }
+        return match text.split_once('=') {
+            Some((k, _)) => format!("{k}=<v>"),
+            None if text.chars().count() <= 32 && !text.contains(char::is_whitespace) => text.to_string(),
+            None => "<flag>".into(),
+        };
+    }
+    if let Some(k) = assignment_key(text) {
+        return format!("{k}=<v>");
+    }
+    if quoted {
+        return "<str>".into();
+    }
+    if re(&NUMBER, r"^-?\d+(\.\d+)?[A-Za-z%]{0,2}$").is_match(text) {
+        return "<n>".into();
+    }
+    if text.contains('$') || text.contains('`') {
+        return "<var>".into();
+    }
+    if text.contains('/') || text.starts_with('~') || text.starts_with('.') || re(&EXT, r"\.[A-Za-z0-9]{1,6}$").is_match(text) {
+        return "<path>".into();
+    }
+    let has_digit = text.chars().any(|c| c.is_ascii_digit());
+    if (text.len() >= 8 && re(&HEX, r"^[0-9a-fA-F-]+$").is_match(text) && has_digit) || (text.len() >= 12 && has_digit) {
+        return "<id>".into();
+    }
+    if *bare < 2 && text.len() <= 24 && re(&PLAIN, r"^[A-Za-z][A-Za-z0-9_:-]*$").is_match(text) {
+        *bare += 1;
+        return text.to_string();
+    }
+    "<arg>".into()
+}
+
+const SHELL_KEYWORDS: &[&str] = &["do", "then", "else", "elif", "time", "!", "{", "}", "if", "while", "until"];
+const SETUP_COMMANDS: &[&str] = &["cd", "export", "source", ".", "set", "unset", "pushd", "popd", "setopt", "umask", "ulimit"];
+const STATUS_ONLY: &[&str] = &["echo", "printf", "true", ":", "date"];
+/// 출력을 읽기만 하는 명령: stdout의 오류 문구는 대개 읽은 내용이다.
+/// 그래서 도구나 셸이 직접 낸 줄(`ls: …`, `zsh: …`, `Parse error …`)일 때만 오류로 본다.
+const READERS: &[&str] = &["cat", "sed", "grep", "rg", "head", "tail", "less", "bat", "awk", "jq", "ls", "find", "git", "sqlite3", "duckdb", "wc", "cut", "sort", "diff"];
+
+#[derive(Debug, Default, PartialEq)]
+struct Norm {
+    /// 경로·숫자·ID·문자열을 자리표시자로 바꾼 명령 모양
+    norm: String,
+    /// 준비 명령(cd, export …)을 건너뛴 첫 명령 이름
+    head: String,
+    /// 마지막 명령의 종료 코드가 가려졌나: 파이프 뒤 단계, `||` 뒤, 끝에 붙은 echo·true
+    masked: bool,
+}
+
+fn normalize(cmd: &str) -> Norm {
+    let toks = lex(&strip_heredocs(cmd));
+    let mut text = String::new();
+    let mut names: Vec<(Option<&'static str>, String)> = Vec::new();
+    let mut before: Option<&'static str> = None;
+    for seg in toks.split(|t| matches!(t, Tok::Op(_))) {
+        // split은 연산자를 버리므로 구간 앞 연산자를 위치로 다시 찾는다
+        let offset = seg.as_ptr() as usize - toks.as_ptr() as usize;
+        let index = offset / std::mem::size_of::<Tok>();
+        if index > 0
+            && let Tok::Op(o) = &toks[index - 1]
+        {
+            before = Some(o);
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let (mut name, mut bare) = (None::<String>, 0usize);
+        for t in seg {
+            let Tok::Word { text: w, quoted } = t else { continue };
+            if name.is_none() {
+                if let (Some(k), false) = (assignment_key(w), SHELL_KEYWORDS.contains(&w.as_str())) {
+                    parts.push(format!("{k}=<v>"));
+                } else if SHELL_KEYWORDS.contains(&w.as_str()) {
+                    parts.push(w.clone());
+                } else {
+                    let n = if w.contains('$') { "<var>".to_string() } else { base(w).to_string() };
+                    parts.push(n.clone());
+                    name = Some(n);
+                }
+                continue;
+            }
+            let p = classify_word(w, *quoted, &mut bare);
+            // 같은 자리표시자가 이어지면 하나로 줄인다 (cat a b c → cat <path>+)
+            match parts.last_mut() {
+                Some(last) if p.starts_with('<') && p.ends_with('>') && (*last == p || *last == format!("{p}+")) => *last = format!("{p}+"),
+                _ => parts.push(p),
+            }
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            let o = before.unwrap_or(";");
+            text.push_str(if o == ";" { "; " } else { " " });
+            if o != ";" {
+                text.push_str(o);
+                text.push(' ');
+            }
+        }
+        text.push_str(&parts.join(" "));
+        if let Some(n) = name {
+            names.push((before, n));
+        }
+    }
+    let head = names.iter().map(|(_, n)| n).find(|n| !SETUP_COMMANDS.contains(&n.as_str())).or(names.first().map(|(_, n)| n)).cloned().unwrap_or_default();
+    let masked = match names.last() {
+        Some((Some("|"), _)) | Some((Some("||"), _)) => true,
+        Some((_, n)) => names.len() > 1 && STATUS_ONLY.contains(&n.as_str()),
+        None => false,
+    };
+    Norm { norm: text, head, masked }
+}
+
+/// B단계 argv의 모양. `sh -c CODE`는 CODE를 풀어서 본다.
+fn normalize_argv(argv: &[String]) -> Norm {
+    if let Some(first) = argv.first()
+        && INTERPRETERS.contains(&base(first))
+        && let Some(pos) = argv.iter().position(|a| a == "-c")
+        && let Some(code) = argv.get(pos + 1)
+    {
+        let inner = normalize(code);
+        return Norm { norm: format!("{} -c {{ {} }}", base(first), inner.norm), head: inner.head, masked: inner.masked };
+    }
+    normalize(&shell_join(argv))
+}
+
+fn fingerprint(norm: &str) -> String {
+    sha256_hex(norm.as_bytes())[..16].to_string()
+}
+
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
+}
+
+/// command 이벤트에 넣을 계측 필드.
+fn command_metrics(n: &Norm, session: Option<&str>) -> Map<String, Value> {
+    let (turn_seq, turn_id) = current_turn(session);
+    obj(json!({
+        "cmd_fp": fingerprint(&n.norm), "cmd_norm": clip(&n.norm, NORM_MAX_CHARS), "cmd_head": n.head,
+        "exit_masked": n.masked, "turn_seq": turn_seq, "turn_id": turn_id,
+    }))
+}
+
+/// 출력에서 찾는 오류 문구. 위에서부터 먼저 맞는 분류를 쓴다.
+const ERROR_CLASSES: &[(&str, &str)] = &[
+    ("schema_guess", r"(?i)no such (column|table)|binder error|catalog error|unknown column|(column|relation|table) \S+ does not exist|KeyError|AttributeError|has no attribute"),
+    ("cli_usage", r"(?im)unrecognized arguments?|unknown (option|flag|command|subcommand)|invalid option|illegal option|unexpected argument|no such command|^usage: |error: argument "),
+    ("command_missing", r"command not found|ModuleNotFoundError|No module named|cannot find module"),
+    ("path_missing", r"No such file or directory|cannot access|Not a directory"),
+    ("shell_syntax", r"no matches found|syntax error|parse error|unexpected EOF|unexpected token|bad substitution|unterminated|unmatched"),
+    ("permission", r"Permission denied|Operation not permitted|EACCES"),
+    ("timeout", r"(?i)timed out|deadline exceeded"),
+    ("exception", r"Traceback \(most recent call last\)|panicked at|Exception in thread|UnhandledPromiseRejection|(?m)^fatal: "),
+    ("test_fail", r"\bFAILED\b|\b[1-9]\d* failed\b|AssertionError|error\[E\d+\]"),
+];
+
+fn error_regexes() -> &'static Vec<(&'static str, Regex)> {
+    static RE: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    RE.get_or_init(|| ERROR_CLASSES.iter().map(|(name, pattern)| (*name, Regex::new(pattern).unwrap())).collect())
+}
+
+fn mask_line(line: &str) -> String {
+    static TOKEN: OnceLock<Regex> = OnceLock::new();
+    let masked = url_password().replace_all(line, "${1}***@");
+    re(&TOKEN, r"(ghp_|gho_|ghs_|github_pat_|sk-|xox[abprs]-|AKIA|ASIA|eyJ)[A-Za-z0-9_.\-]+").replace_all(&masked, "***").into_owned()
+}
+
+/// 글의 앞뒤만 본다(긴 출력에서 비용을 묶는다). (분류, 맞은 줄)
+fn classify_error(text: &str) -> Option<(&'static str, String)> {
+    let mut end = text.len().min(SCAN_HEAD_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut start = text.len().saturating_sub(SCAN_TAIL_BYTES).max(end);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    for part in [&text[..end], &text[start..]] {
+        for (name, regex) in error_regexes() {
+            if let Some(m) = regex.find(part) {
+                let from = part[..m.start()].rfind('\n').map_or(0, |i| i + 1);
+                let to = part[m.end()..].find('\n').map_or(part.len(), |i| m.end() + i);
+                return Some((name, clip(&mask_line(part[from..to].trim()), 200)));
+            }
+        }
+    }
+    None
+}
+
+/// 읽기 명령의 stdout에서 찾은 줄이 도구·셸의 오류 메시지 모양인가.
+fn tool_message(line: &str, head: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    (!head.is_empty() && line.starts_with(&format!("{head}: ")))
+        || re(&RE, r"^((zsh|bash|sh|dash|env|xargs)(:| )|\(eval\):\d+|Parse error|Runtime error|[A-Z][a-z]+ Error:|Error:|fatal:|error:)").is_match(line)
+}
+
+fn turn_file(session: &str) -> PathBuf {
+    root().join("run/turn").join(safe_name(session))
+}
+
+/// 세션의 현재 작업 단위(사용자 발화 1회). 기록이 없으면 (None, None).
+fn current_turn(session: Option<&str>) -> (Option<u64>, Option<String>) {
+    let Some(v) = session.filter(|s| !s.is_empty()).and_then(|s| fs::read(turn_file(s)).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+        return (None, None);
+    };
+    (v["turn_seq"].as_u64(), v["turn_id"].as_str().map(String::from))
+}
+
+/// UserPromptSubmit: 새 작업 단위를 연다. 발화 내용은 저장하지 않고 길이만 남긴다.
+fn hook_prompt(p: &Value) -> Result<()> {
+    let Some(session) = p["session_id"].as_str().filter(|s| !s.is_empty()) else { return Ok(()) };
+    ensure_dirs()?;
+    let seq = current_turn(Some(session)).0.unwrap_or(0) + 1;
+    let (turn_id, started) = (new_id(), now_ts());
+    fs::write(turn_file(session), serde_json::to_vec(&json!({"turn_seq": seq, "turn_id": turn_id, "started_at": started}))?)?;
+    append(obj(json!({
+        "type": "turn", "ts": started, "phase": "start", "session_id": session, "turn_seq": seq, "turn_id": turn_id,
+        "cwd": p["cwd"], "prompt_chars": p["prompt"].as_str().map(|s| s.chars().count()),
+    })))
+}
+
+/// Stop: 작업 단위를 닫는다. 같은 발화에서 Stop이 여러 번 오면 마지막 것이 끝 시각이다.
+fn hook_stop(p: &Value) -> Result<()> {
+    let session = p["session_id"].as_str();
+    let (Some(seq), Some(turn_id)) = current_turn(session) else { return Ok(()) };
+    append(obj(json!({"type": "turn", "phase": "end", "session_id": session, "turn_seq": seq, "turn_id": turn_id, "cwd": p["cwd"]})))
+}
+
 // ---------- 명령 ----------
 
 fn read_stdin_json() -> Result<Value> {
@@ -513,6 +916,8 @@ fn hook(phase: &str) -> Result<()> {
         "pre" => hook_pre(&payload),
         "post" => hook_post(&payload),
         "session-start" => hook_session_start(&payload),
+        "prompt" => hook_prompt(&payload),
+        "stop" => hook_stop(&payload),
         _ => bail!("알 수 없는 hook 단계: {phase}"),
     }
 }
@@ -528,24 +933,28 @@ fn hook_pre(p: &Value) -> Result<()> {
     let r = ensure_dirs()?;
     let started = now_ts();
     let claude_pid = std::env::var("CLAUDE_PID").ok().and_then(|v| v.parse::<i32>().ok());
+    let norm = normalize(command);
     if !tool_use_id.is_empty() {
         let entry = json!({
             "exec_id": exec_id, "tier": "A", "tool_use_id": tool_use_id, "session_id": p["session_id"],
             "started_at": started, "cwd": cwd, "command": command, "claude_pid": claude_pid,
+            "cmd_head": norm.head, "exit_masked": norm.masked,
         });
         fs::write(r.join("run/a").join(safe_name(tool_use_id)), serde_json::to_vec(&entry)?)?;
     }
     let env_sha = record_environ()?;
-    append(obj(json!({
+    let mut event = obj(json!({
         "type": "command", "ts": started, "exec_id": exec_id, "tier": "A",
-        "tool_use_id": tool_use_id, "session_id": p["session_id"], "agent": "claude",
+        "tool_use_id": tool_use_id, "session_id": p["session_id"], "agent": "claude", "agent_id": p["agent_id"],
         "host": hostname(), "user": username(), "uid": unsafe { libc::getuid() },
         "cwd": cwd, "command": command, "argv": Value::Null,
         "environ_sha256": env_sha, "environ_source": "hook",
         "pid": Value::Null, "pgid": Value::Null,
         "run_in_background": p["tool_input"]["run_in_background"].as_bool().unwrap_or(false),
         "description": p["tool_input"]["description"],
-    })))?;
+    }));
+    event.extend(command_metrics(&norm, p["session_id"].as_str()));
+    append(event)?;
     append(obj(json!({"type": "status", "ts": started, "exec_id": exec_id, "state": "running"})))?;
     let mut found = Vec::new();
     detect(command, &cwd, &mut found);
@@ -586,9 +995,24 @@ fn hook_post(p: &Value) -> Result<()> {
     } else {
         ("succeeded", Some(0), None, None)
     };
+    // 출력 계측: 종료 코드가 가려져도 실패를 찾을 수 있게 크기와 오류 문구를 남긴다.
+    // stderr는 강한 신호, stdout은 읽기 명령이면 내용일 뿐이라 보지 않는다.
+    let (stdout, stderr) = (resp["stdout"].as_str().unwrap_or_default(), resp["stderr"].as_str().unwrap_or_default());
+    let head = entry["cmd_head"].as_str().unwrap_or_default();
+    let reader = READERS.contains(&head);
+    let found = if failure {
+        classify_error(p["error"].as_str().unwrap_or_default()).map(|f| ("error", f))
+    } else {
+        classify_error(stderr).map(|f| ("stderr", f)).or_else(|| classify_error(stdout).filter(|(_, line)| !reader || tool_message(line, head)).map(|f| ("stdout", f)))
+    };
     append(obj(json!({
         "type": "status", "exec_id": exec_id, "state": state, "exit_code": code, "detail": detail,
         "duration_ms": p["duration_ms"], "background_task_id": bg,
+        "stdout_bytes": if failure { p["error"].as_str().map(str::len) } else { resp["stdout"].as_str().map(str::len) },
+        "stderr_bytes": resp["stderr"].as_str().map(str::len),
+        "error_class": found.as_ref().map(|(_, (class, _))| *class),
+        "error_stream": found.as_ref().map(|(stream, _)| *stream),
+        "error_line": found.as_ref().map(|(_, (_, line))| line.as_str()),
     })))?;
     let _ = fs::remove_file(entry_path);
     Ok(())
@@ -659,14 +1083,16 @@ fn begin_inner(pid: i32, log: Option<PathBuf>, detail: Option<String>, argv: &[S
     });
     fs::write(r.join("run/b").join(format!("{exec_id}.json")), serde_json::to_vec(&entry)?)?;
     let env_sha = record_environ()?;
-    append(obj(json!({
+    let mut event = obj(json!({
         "type": "command", "ts": started, "exec_id": exec_id, "tier": "B",
         "tool_use_id": Value::Null, "session_id": session, "agent": agent_name(),
         "host": hostname(), "user": username(), "uid": unsafe { libc::getuid() },
         "cwd": cwd, "command": command, "argv": argv,
         "environ_sha256": env_sha, "environ_source": "process",
         "pid": pid, "pgid": pgid, "run_in_background": false, "description": detail,
-    })))?;
+    }));
+    event.extend(command_metrics(&normalize_argv(argv), session.as_deref()));
+    append(event)?;
     append(obj(json!({"type": "log", "ts": started, "exec_id": exec_id, "path": log, "stream": "combined"})))?;
     append(obj(json!({"type": "status", "ts": started, "exec_id": exec_id, "state": "running", "detail": detail})))?;
     let mut found = Vec::new();
@@ -791,6 +1217,8 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
     ("PostToolUse", Some("Bash"), "hook post"),
     ("PostToolUseFailure", Some("Bash"), "hook post"),
     ("SessionStart", None, "hook session-start"),
+    ("UserPromptSubmit", None, "hook prompt"),
+    ("Stop", None, "hook stop"),
 ];
 
 fn is_xr_hook(entry: &Value, phase: &str) -> bool {
@@ -1092,6 +1520,15 @@ fn gc(keep_days: u64, as_json: bool) -> Result<()> {
         }
     }
     report.insert("lost".into(), json!(lost));
+    // 오래된 세션의 작업 단위 표식 삭제
+    if let Ok(rd) = fs::read_dir(r.join("run/turn")) {
+        for entry in rd.flatten() {
+            let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(TURN_STALE_SECS));
+            if old {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     // 3. 보존 기간이 지난 기본 위치 로그 삭제
     let mut removed = Vec::new();
     let keep = Duration::from_secs(keep_days * 86400);
@@ -1209,6 +1646,53 @@ mod tests {
     fn parses_exit_code() {
         assert_eq!(exit_code_in("Exit code 2\nboom"), Some(2));
         assert_eq!(exit_code_in("nothing"), None);
+    }
+
+    fn norm(cmd: &str) -> String {
+        normalize(cmd).norm
+    }
+
+    #[test]
+    fn normalizes_commands_to_a_shape() {
+        assert_eq!(norm("cd /a/b && cargo test --release foo_bar 2>&1 | tail -20"), "cd <path> && cargo test --release foo_bar 2>&1 | tail <n>");
+        assert_eq!(norm("cat a.txt b.txt /tmp/c"), "cat <path>+");
+        assert_eq!(norm("sqlite3 ~/x.sqlite3 \"select 1\""), "sqlite3 <path> <str>");
+        assert_eq!(norm("FOO=1 python3 - <<'EOF'\nprint('a | b; c')\nEOF\necho done"), "FOO=<v> python3 - <<HEREDOC; echo done");
+        assert_eq!(norm("git log --oneline -n 5 main feature other"), "git log --oneline -n <n> main <arg>+");
+        assert_eq!(norm("for f in a b; do echo $f; done"), "for f in <arg>+; do echo <var>; done");
+        assert_eq!(norm("x=$(date +%s | cut -c1-3); echo $x # note; ignored"), "x=<v>; echo <var>");
+        // 값만 다른 두 명령은 같은 지문이다
+        assert_eq!(fingerprint(&norm("grep -n 'foo' src/a.rs")), fingerprint(&norm("grep -n \"bar baz\" lib/b.rs")));
+    }
+
+    #[test]
+    fn finds_head_and_masked_exit() {
+        let n = normalize("cd ~/x; export A=1; uv run pytest -q tests/");
+        assert_eq!((n.head.as_str(), n.masked), ("uv", false));
+        assert!(normalize("make build 2>&1 | tail -5").masked);
+        assert!(normalize("make build || true").masked);
+        assert!(normalize("make build; echo rc=$?").masked);
+        assert!(!normalize("set -o pipefail; make build && make test").masked);
+        assert!(!normalize("echo hi").masked);
+        assert_eq!(normalize_argv(&["bash".into(), "-c".into(), "pytest -q | tail -3".into()]), Norm { norm: "bash -c { pytest -q | tail <n> }".into(), head: "pytest".into(), masked: true });
+    }
+
+    #[test]
+    fn classifies_error_text() {
+        assert_eq!(classify_error("ok\nParse error: no such column: status\n  select"), Some(("schema_guess", "Parse error: no such column: status".into())));
+        assert_eq!(classify_error("(eval):1: no matches found: /x/*.db").unwrap().0, "shell_syntax");
+        assert_eq!(classify_error("cat: nope: No such file or directory").unwrap().0, "path_missing");
+        assert_eq!(classify_error("usage: tool [-h]\ntool: error: unrecognized arguments: --x").unwrap().0, "cli_usage");
+        assert_eq!(classify_error("all good\n3 passed"), None);
+        assert_eq!(classify_error("test result: ok. 10 passed; 0 failed; 0 ignored"), None);
+        assert_eq!(classify_error("2 passed, 1 failed").unwrap().0, "test_fail");
+        assert_eq!(classify_error("fatal: bad token ghp_abcDEF123 at https://u:pw@h/x").unwrap().1, "fatal: bad token *** at https://u:***@h/x");
+        assert!(tool_message("ls: /nope: No such file or directory", "ls"));
+        assert!(tool_message("(eval):1: no matches found: /x/*.db", "ls"));
+        assert!(tool_message("Parse error near line 1: no such column: status", "sqlite3"));
+        assert!(!tool_message("KeyError는 키가 없을 때 난다", "cat"));
+        let long = "x".repeat(200_000) + "\nzsh: command not found: foo\n";
+        assert_eq!(classify_error(&long).unwrap().0, "command_missing");
     }
 
     fn scratch(name: &str) -> PathBuf {

@@ -30,7 +30,7 @@ macOS와 Linux에서 동작한다(macOS에서는 `xr run`이 `caffeinate`로 잠
 ```sh
 git clone <this repo> && cd xr
 just install   # xr, xj → $CARGO_HOME/bin, justfile·SQL → $XR_HOME (기본 ~/.xr)
-just hooks     # ~/.claude/settings.json에 hook 4개 등록 (백업을 남긴다)
+just hooks     # ~/.claude/settings.json에 hook 6개 등록 (백업을 남긴다)
 xj doctor      # 점검
 ```
 
@@ -42,6 +42,8 @@ xj doctor      # 점검
 | PostToolUse | Bash | `xr hook post` |
 | PostToolUseFailure | Bash | `xr hook post` |
 | SessionStart | (전체) | `xr hook session-start` |
+| UserPromptSubmit | (전체) | `xr hook prompt` |
+| Stop | (전체) | `xr hook stop` |
 
 hook은 오류가 나도 항상 종료 코드 0으로 끝나 세션을 막지 않는다. 오류는 `$XR_HOME/hook-errors.log`에 남는다. 호출당 추가 지연은 수 ms다.
 
@@ -88,6 +90,9 @@ xr end "$id" --state $([ $rc -eq 0 ] && echo succeeded || echo failed) --exit-co
 | `xj env [ID] [정규식]` | 실행 시점 환경변수 |
 | `xj script [ID]` | 스크립트 원본 |
 | `xj output [ID]` | A단계 실행의 출력 (Claude Code 대화 기록에서 찾는다) |
+| `xj turns [N]` | 최근 작업 단위(사용자 발화 1회): 벽시계 시간, 실행 수·시간, 실패, 가려진 실패 |
+| `xj fp [N] [정렬 열]` | 명령 지문별 횟수·시간(중앙값, p90)·실패 |
+| `xj hidden [N]` | 성공으로 기록됐지만 오류 문구가 있는 실행 |
 | `xj sql 'QUERY'` / `xj shell` | duckdb로 직접 조회 |
 | `xj compact` | 지난 날짜 spool → parquet |
 | `xj gc [--keep-days N]` | `lost`·`deleted` 판정, 로그 상태 갱신, N일(기본 30) 지난 로그 삭제 |
