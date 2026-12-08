@@ -15,7 +15,20 @@ fn home(name: &str) -> PathBuf {
 }
 
 fn xr(home: &Path, args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_xr"))
+    xr_in(home, args, stdin, None, None)
+}
+
+/// session: CLAUDE_CODE_SESSION_ID 값(None이면 지운다), dir: 작업 디렉터리
+fn xr_in(home: &Path, args: &[&str], stdin: Option<&str>, session: Option<&str>, dir: Option<&Path>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xr"));
+    match session {
+        Some(s) => cmd.env("CLAUDE_CODE_SESSION_ID", s),
+        None => cmd.env_remove("CLAUDE_CODE_SESSION_ID"),
+    };
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    let mut child = cmd
         .args(args)
         .env("XR_HOME", home)
         .env_remove("CLAUDE_PID")
@@ -137,4 +150,48 @@ fn hooks_install_is_idempotent_and_reversible() {
     let doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
     assert_eq!(doc["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
     assert_eq!(doc["hooks"]["PreToolUse"].as_array().unwrap().len(), 0);
+}
+
+fn begin_id(out: Output) -> String {
+    String::from_utf8(out.stdout).unwrap().trim().split_once('\t').unwrap().0.to_string()
+}
+
+fn latest(home: &Path, session: Option<&str>, dir: Option<&Path>, all: bool) -> Output {
+    let mut args = vec!["log-path", "latest"];
+    if all {
+        args.push("--all");
+    }
+    xr_in(home, &args, None, session, dir)
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn log_path_latest_is_scoped_to_caller() {
+    let h = home("latest");
+    let (da, db) = (h.join("a"), h.join("b"));
+    fs::create_dir_all(&da).unwrap();
+    fs::create_dir_all(&db).unwrap();
+    let pid = std::process::id().to_string(); // 살아 있는 pid: 실행 중으로 남는다
+    // 세션 S1의 작업은 실행 중, 세션 S2의 작업은 더 늦게 시작해 끝났다
+    let s1 = begin_id(xr_in(&h, &["begin", "--pid", &pid, "--", "sleep", "1"], None, Some("S1"), Some(&da)));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let s2 = begin_id(xr_in(&h, &["begin", "--pid", &pid, "--", "true"], None, Some("S2"), Some(&db)));
+    assert!(xr(&h, &["end", &s2, "--state", "succeeded", "--exit-code", "0"], None).status.success());
+    let log = |id: &str| h.join("logs").join(format!("{id}.log")).display().to_string();
+
+    // 세션 기준: 다른 세션의 실행 중 작업에 끌려가지 않는다
+    assert_eq!(stdout(&latest(&h, Some("S2"), None, false)), log(&s2));
+    assert_eq!(stdout(&latest(&h, Some("S1"), None, false)), log(&s1));
+    // 세션이 없으면 현재 디렉터리 아래
+    assert_eq!(stdout(&latest(&h, None, Some(&da), false)), log(&s1));
+    assert_eq!(stdout(&latest(&h, None, Some(&h), false)), log(&s2));
+    // --all은 실행 중 여부와 상관없이 가장 늦게 시작한 것
+    assert_eq!(stdout(&latest(&h, Some("S1"), None, true)), log(&s2));
+    // 범위 안에 기록이 없으면 다른 세션 로그를 내놓지 않고 실패한다
+    let none = latest(&h, Some("S3"), None, false);
+    assert!(!none.status.success());
+    assert!(stdout(&none).is_empty());
 }

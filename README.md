@@ -94,6 +94,7 @@ xr end "$id" --state $([ $rc -eq 0 ] && echo succeeded || echo failed) --exit-co
 | `xj doctor` | 읽기 전용 점검 |
 
 ID 자리에는 전체 exec_id, 앞부분, `latest`를 쓸 수 있다.
+`latest`는 호출한 쪽의 범위에서 가장 늦게 시작한 B단계 실행이다. `CLAUDE_CODE_SESSION_ID`가 있으면 그 세션, 없으면 현재 디렉터리와 그 아래에서 실행된 것만 본다. 실행 중 여부는 따지지 않는다. 범위 안에 기록이 없으면 실패한다. 전체에서 고르려면 `xr log-path latest --all`을 쓴다.
 
 `xj compact`와 `xj gc`는 자동으로 돌지 않는다. 하루 한 번 부르는 곳에 넣는다. 예:
 

@@ -78,8 +78,13 @@ enum Cmd {
     },
     /// 실행 중인 B단계 개수 (statusline용)
     Count,
-    /// exec_id의 로그 경로. latest = 가장 최근 B단계, pick = fzf로 고르기
-    LogPath { target: String },
+    /// exec_id의 로그 경로. latest = 이 세션(없으면 현재 디렉터리 아래)에서 가장 늦게 시작한 B단계
+    LogPath {
+        target: String,
+        /// latest를 세션·디렉터리로 거르지 않고 전체에서 고른다
+        #[arg(long)]
+        all: bool,
+    },
     /// lost·deleted 판정, 로그 상태 갱신, 오래된 로그 삭제
     Gc {
         #[arg(long, default_value_t = 30)]
@@ -1003,17 +1008,48 @@ fn spool_events(kind: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-fn log_path(target: &str) -> Result<()> {
+/// latest의 대상: 호출한 세션(CLAUDE_CODE_SESSION_ID)이 있으면 그 세션의 B단계,
+/// 없으면 현재 디렉터리와 그 아래에서 실행된 B단계 중 가장 늦게 시작한 것. 실행 중 여부는 보지 않는다.
+fn latest_log(all: bool) -> Result<(String, String)> {
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty());
+    let cwd = std::env::current_dir()?;
+    let mut owner: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for c in spool_events("command")? {
+        if let Some(id) = c["exec_id"].as_str() {
+            owner.insert(id.to_string(), (c["session_id"].as_str().map(String::from), c["cwd"].as_str().map(String::from)));
+        }
+    }
+    let matches = |id: &str| -> bool {
+        if all {
+            return true;
+        }
+        let Some((sid, dir)) = owner.get(id) else { return false };
+        match &session {
+            Some(s) => sid.as_deref() == Some(s.as_str()),
+            None => dir.as_deref().is_some_and(|d| Path::new(d).starts_with(&cwd)),
+        }
+    };
+    let best = spool_events("log")?
+        .into_iter()
+        .filter(|l| l["exec_id"].as_str().is_some_and(&matches))
+        .max_by(|a, b| a["ts"].as_str().cmp(&b["ts"].as_str()));
+    let Some(l) = best else {
+        let scope = match &session {
+            Some(s) if !all => format!("세션 {s}"),
+            _ if !all => format!("디렉터리 {}", cwd.display()),
+            _ => "전체".to_string(),
+        };
+        bail!("{scope}에서 기록된 로그가 없다 (전체에서 고르려면 xr log-path latest --all)");
+    };
+    Ok((l["exec_id"].as_str().unwrap_or_default().to_string(), l["path"].as_str().unwrap_or_default().to_string()))
+}
+
+fn log_path(target: &str, all: bool) -> Result<()> {
     let r = ensure_dirs()?;
     if target == "latest" {
-        let running = running_b()?;
-        if let Some(e) = running.iter().rev().find(|e| e["alive"].as_bool().unwrap_or(false)) {
-            println!("{}", e["log"].as_str().unwrap_or_default());
-            return Ok(());
-        }
-        let logs = spool_events("log")?;
-        let last = logs.last().context("기록된 로그가 없다")?;
-        println!("{}", last["path"].as_str().unwrap_or_default());
+        let (exec_id, path) = latest_log(all)?;
+        eprintln!("latest = {exec_id}");
+        println!("{path}");
         return Ok(());
     }
     let entry = r.join("run/b").join(format!("{}.json", safe_name(target)));
@@ -1124,7 +1160,7 @@ fn main() {
         Cmd::Record => record(),
         Cmd::Ps { json, cwd, all } => ps(json, cwd, all),
         Cmd::Count => count(),
-        Cmd::LogPath { target } => log_path(&target),
+        Cmd::LogPath { target, all } => log_path(&target, all),
         Cmd::Gc { keep_days, json } => gc(keep_days, json),
         Cmd::Run { limit, grace, log, detail, argv } => run(limit, grace, log, detail, argv).map(|c| std::process::exit(c)),
         Cmd::Hooks { action, settings, bin } => hooks(&action, settings, bin).map(|c| std::process::exit(c)),
