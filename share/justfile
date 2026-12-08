@@ -1,0 +1,150 @@
+# xr 전역 justfile. 데이터 디렉터리(~/.xr)에 설치되어 그 자리에서 실행된다.
+# 별칭: alias xj='just --justfile ~/.xr/justfile'
+# ID 자리에는 전체 exec_id, 앞부분(prefix), latest를 쓸 수 있다.
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+export XR_HOME := justfile_directory()
+tables := "exec_command environ exec_status script exec_script log log_stat"
+db := "duckdb -no-agent -init /dev/null :memory: -cmd '.read spool.sql' -cmd '.read views.sql'"
+pick := "(SELECT exec_id FROM all_exec_command WHERE '{ID}' = 'latest' OR exec_id LIKE '{ID}%' ORDER BY started_at DESC LIMIT 1)"
+
+# 레시피 고르기
+default:
+    @just --justfile {{justfile()}} --choose
+
+# 실행 중 목록. -a: 끝나지 않은 A단계(hook)도, --json: JSON
+ps *args:
+    @xr ps {{args}}
+
+# 지금 디렉터리 아래에서 실행 중인 것만
+here *args:
+    @xr ps --cwd '{{invocation_directory()}}' {{args}}
+
+# 로그를 따라 보기(tail -F). ID: exec_id | latest | pick(fzf)
+tail id="latest":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    t='{{id}}'
+    if [ "$t" = pick ]; then
+      t=$(xr ps -a --json | jq -r '.data[] | select(.log) | [.exec_id, (.command|tostring|.[0:120])] | @tsv' | fzf --delimiter='\t' --with-nth=2.. | cut -f1)
+    fi
+    p=$(xr log-path "$t")
+    echo "== $p" >&2
+    exec tail -n 50 -F "$p"
+
+# 로그 끝부분만 출력하고 끝난다(에이전트용)
+log id="latest" n="50":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    p=$(xr log-path '{{id}}')
+    echo "== $p" >&2
+    tail -n '{{n}}' "$p"
+
+# 최근 실행 목록. tier: A | B | 빈칸(전체)
+recent n="20" tier="":
+    @{{db}} -c "SELECT exec_id, tier, strftime(started_at, '%m-%d %H:%M:%S') AS started, state, exit_code, took, left(replace(command, chr(10), ' ⏎ '), 70) AS command FROM execs WHERE '{{tier}}' = '' OR tier = '{{tier}}' ORDER BY started_at DESC LIMIT {{n}}"
+
+# 한 실행의 명령, 상태 이력, 스크립트, 로그
+show id="latest":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sel="{{replace(pick, '{ID}', id)}}"
+    {{db}} <<SQL
+    .mode line
+    SELECT * EXCLUDE (environ) FROM exec_command WHERE exec_id = $sel;
+    .mode box
+    SELECT strftime(ts, '%m-%d %H:%M:%S.%g') AS ts, state, exit_code, left(detail, 80) AS detail FROM exec_status WHERE exec_id = $sel ORDER BY ts;
+    SELECT kind, interpreter, path, left(sha256, 12) AS sha, size FROM script WHERE exec_id = $sel;
+    SELECT path, stream, "exists", bytes, mtime FROM log WHERE exec_id = $sel;
+    SQL
+
+# 실행 시점의 환경변수(비밀값은 *** 로 저장됨). grep: 키 필터(정규식)
+env id="latest" grep="":
+    @{{db}} -c "SELECT k AS key, v AS value FROM (SELECT unnest(map_keys(environ)) AS k, unnest(map_values(environ)) AS v FROM exec_command WHERE exec_id = {{replace(pick, '{ID}', id)}}) WHERE '{{grep}}' = '' OR regexp_matches(k, '{{grep}}') ORDER BY k"
+
+# 실행했던 스크립트 원본(파일이 지워졌어도 나온다)
+script id="latest":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    viewer=cat; command -v bat >/dev/null && viewer="bat --paging=never --style=header,grid"
+    {{db}} -list -separator $'\t' -noheader -c "SELECT sha256, coalesce(path, '(' || kind || ')'), coalesce(interpreter, '') FROM script WHERE exec_id = {{replace(pick, '{ID}', id)}}" |
+    while IFS=$'\t' read -r sha name interp; do
+      echo "### $name  [$interp] sha256=${sha:0:12}"
+      $viewer "scripts/$sha"; [ -n "$(tail -c1 "scripts/$sha")" ] && echo
+    done
+
+# duckdb SQL 직접 실행. 뷰: execs, exec_command, exec_status, exec_state_latest, script, log
+sql query:
+    @{{db}} -c "{{query}}"
+
+# duckdb 대화형 셸(뷰를 읽어 둔 상태)
+shell:
+    @{{db}}
+
+# 지난 날짜 spool을 parquet로 정리하고 spool/done/으로 옮긴다
+compact:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    today=$(date +%F); n=0
+    for f in spool/2*.jsonl; do
+      [ -e "$f" ] || continue
+      d=$(basename "$f" .jsonl)
+      [[ "$d" < "$today" ]] || continue
+      sql=""
+      for t in {{tables}}; do
+        mkdir -p "parquet/$t/date=$d"
+        sql+="COPY (SELECT * EXCLUDE (filename) FROM spool_$t WHERE filename = 'spool/$d.jsonl') TO 'parquet/$t/date=$d/data.parquet' (FORMAT parquet);"
+      done
+      duckdb -no-agent -init /dev/null :memory: -cmd '.read spool.sql' -c "$sql"
+      mv "$f" spool/done/
+      echo "compacted $d"; n=$((n+1))
+    done
+    echo "compacted days: $n"
+
+# lost·deleted 판정, 로그 상태 갱신, 보존 기간 지난 로그 삭제
+gc *args:
+    @xr gc {{args}}
+
+# 디렉터리와 빈 parquet placeholder 만들기 (설치 때 한 번)
+init:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    xr init >/dev/null
+    for t in {{tables}}; do
+      p="parquet/$t/date=0000-00-00/data.parquet"
+      [ -e "$p" ] && continue
+      mkdir -p "$(dirname "$p")"
+      duckdb -no-agent -init /dev/null :memory: -cmd '.read spool.sql' -c "COPY (SELECT * EXCLUDE (filename) FROM spool_$t WHERE false) TO '$p' (FORMAT parquet)"
+    done
+    echo "initialized $XR_HOME"
+
+# 읽기 전용 점검
+doctor:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    ok() { printf '  ok    %s\n' "$1"; }; bad() { printf '  FAIL  %s\n' "$1"; fail=1; }; fail=0
+    command -v xr >/dev/null && ok "xr: $(command -v xr) ($(xr --version))" || bad "xr가 PATH에 없다"
+    command -v duckdb >/dev/null && ok "duckdb: $(duckdb --version 2>/dev/null | head -1)" || bad "duckdb가 PATH에 없다"
+    s=~/.claude/settings.json
+    for h in "PreToolUse:xr hook pre" "PostToolUse:xr hook post" "PostToolUseFailure:xr hook post" "SessionStart:xr hook session-start"; do
+      ev=${h%%:*}; cmd=${h#*:}
+      jq -e --arg ev "$ev" --arg c "$cmd" '.hooks[$ev][]?.hooks[]? | select(.command | contains($c))' "$s" >/dev/null && ok "hook $ev → $cmd" || bad "hook 미등록: $ev → $cmd"
+    done
+    grep -q 'xr_begin' ~/session-tools/run-long && ok "run-long가 xr begin을 부른다" || bad "run-long에 xr 연동이 없다"
+    [ -w spool ] && ok "spool 쓰기 가능" || bad "spool에 쓸 수 없다"
+    today=$(date +%F); pending=0
+    for f in spool/2*.jsonl; do [ -e "$f" ] || continue; d=$(basename "$f" .jsonl); [[ "$d" < "$today" ]] && pending=$((pending+1)); done
+    [ "$pending" -eq 0 ] && ok "정리 대기 날짜 없음" || printf '  warn  정리 안 된 지난 날짜 %s개 (just compact)\n' "$pending"
+    n=$({{db}} -list -noheader -c "SELECT count(*) FROM execs" 2>&1) && ok "뷰 바인딩, 실행 기록 $n건" || bad "뷰 오류: $n"
+    ok "실행 중 B단계 $(xr count)건"
+    if [ -s hook-errors.log ]; then printf '  warn  hook 오류 %s줄, 마지막:\n' "$(wc -l < hook-errors.log | tr -d ' ')"; tail -3 hook-errors.log | sed 's/^/        /'; else ok "hook 오류 없음"; fi
+    exit $fail
+
+# A단계 실행의 출력(세션 메타DB exec_events에서). 먼저 select-claude-session index로 갱신한다
+output id="latest":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tu=$({{db}} -list -noheader -c "SELECT coalesce(tool_use_id, '') FROM all_exec_command WHERE exec_id = {{replace(pick, '{ID}', id)}}")
+    [ -n "$tu" ] || { echo "tool_use_id가 없다(B단계면 xj log를 쓴다)" >&2; exit 1; }
+    sqlite3 ~/claude-session-info.sqlite3 "SELECT output FROM exec_events WHERE call_id = '$tu'" | grep . || echo "exec_events에 아직 없다: select-claude-session index 후 다시" >&2

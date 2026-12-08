@@ -1,0 +1,3 @@
+#!/bin/sh
+# xr 전역 justfile 실행기: xj [레시피] [인자...]
+exec just --justfile "${XR_HOME:-$HOME/.xr}/justfile" "$@"

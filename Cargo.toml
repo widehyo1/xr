@@ -1,0 +1,25 @@
+[package]
+name = "xr"
+version = "0.1.0"
+edition = "2024"
+description = "Exec metadata recorder: commands, status, scripts and logs of agent-run processes"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+regex = "1"
+serde_json = "1"
+sha2 = "0.10"
+ulid = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[[bin]]
+name = "xr"
+path = "src/main.rs"
