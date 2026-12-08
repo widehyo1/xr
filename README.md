@@ -168,6 +168,9 @@ n=$(xr count 2>/dev/null || echo 0)
 
 ```sh
 just check   # clippy + 단위·통합 테스트 (통합 테스트는 격리된 XR_HOME에서 바이너리를 실행)
+just stage   # 설치하지 않고 써 보기: target/stage/xj (새 바이너리·recipe), target/stage/hooks.json (claude --settings 용)
+just verified '<실제 세션에서 무엇을 실행했고 무엇을 봤는지>'   # check를 돌리고 지금 소스 지문과 함께 기록
+just install # 기존 설치를 덮어쓸 때는 지금 소스에 대한 verified 기록이 있어야 한다(첫 설치는 통과). 기록은 $XR_HOME/install.log에 남는다
 ```
 
 ## 라이선스
