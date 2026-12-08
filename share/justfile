@@ -14,7 +14,7 @@ pick := "(SELECT exec_id FROM all_exec_command WHERE '{ID}' = 'latest' OR exec_i
 default:
     @just --justfile {{justfile()}} --choose
 
-# 실행 중 목록. -a: 끝나지 않은 A단계(hook)도, --json: JSON
+# 실행 중 목록. -a: 끝나지 않은 A단계(hook)도, --stale: 죽은 세션의 A단계도, --json: JSON
 ps *args:
     @xr ps {{args}}
 
@@ -61,9 +61,12 @@ show id="latest":
     SELECT path, stream, "exists", bytes, mtime FROM log WHERE exec_id = $sel;
     SQL
 
-# 실행 시점의 환경변수(비밀값은 *** 로 저장됨). grep: 키 필터(정규식)
+# 실행 시점의 환경변수(비밀값은 *** 로 저장됨), KEY=VALUE 줄로 전부. grep: 키 필터(정규식). 터미널이면 pager로 연다
 env id="latest" grep="":
-    @{{db}} -c "SELECT k AS key, v AS value FROM (SELECT unnest(map_keys(environ)) AS k, unnest(map_values(environ)) AS v FROM exec_command WHERE exec_id = {{replace(pick, '{ID}', id)}}) WHERE '{{grep}}' = '' OR regexp_matches(k, '{{grep}}') ORDER BY k"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=$({{db}} -list -separator '=' -noheader -c "SELECT k, v FROM (SELECT unnest(map_keys(environ)) AS k, unnest(map_values(environ)) AS v FROM exec_command WHERE exec_id = {{replace(pick, '{ID}', id)}}) WHERE '{{grep}}' = '' OR regexp_matches(k, '{{grep}}') ORDER BY k")
+    if [ -t 1 ]; then printf '%s\n' "$out" | ${PAGER:-less -FRSX}; else printf '%s\n' "$out"; fi
 
 # 실행했던 스크립트 원본(파일이 지워졌어도 나온다)
 script id="latest":
@@ -154,10 +157,56 @@ doctor:
 output id="latest":
     #!/usr/bin/env bash
     set -euo pipefail
-    row=$({{db}} -list -separator $'\t' -noheader -c "SELECT coalesce(tool_use_id, ''), coalesce(session_id, '') FROM all_exec_command WHERE exec_id = {{replace(pick, '{ID}', id)}}")
-    tu=${row%%$'\t'*}; sid=${row#*$'\t'}
-    [ -n "$tu" ] || { echo "tool_use_id가 없다 (B단계는 xj log)" >&2; exit 1; }
+    IFS=$'\t' read -r tu sid aid < <({{db}} -list -separator $'\t' -noheader -c "SELECT coalesce(tool_use_id, '-'), coalesce(session_id, '-'), coalesce(agent_id, '-') FROM all_exec_command WHERE tier = 'A' AND ('{{id}}' = 'latest' OR exec_id LIKE '{{id}}%') ORDER BY started_at DESC LIMIT 1") || true
+    [ -n "${tu:-}" ] && [ "$tu" != - ] || { echo "A단계 실행을 찾지 못했다: {{id}} (B단계는 xj log)" >&2; exit 1; }
     projects=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
-    f=$(ls "$projects"/*/"$sid".jsonl 2>/dev/null | head -1)
-    [ -n "$f" ] || { echo "대화 기록을 찾지 못했다: $projects/*/$sid.jsonl" >&2; exit 1; }
-    grep -F "\"tool_use_id\":\"$tu\"" "$f" | jq -r --arg tu "$tu" 'select(.type == "user") | .message.content[]? | select(.type == "tool_result" and .tool_use_id == $tu) | .content | if type == "string" then . else (map(.text? // "") | join("\n")) end'
+    # 주 세션 기록, 그다음 하위 에이전트 기록(workflow 포함). agent_id를 알면 그 파일을 먼저 본다
+    files=$( { ls "$projects"/*/"$sid"/subagents/agent-"$aid".jsonl "$projects"/*/"$sid"/subagents/workflows/*/agent-"$aid".jsonl "$projects"/*/"$sid".jsonl; find "$projects"/*/"$sid"/subagents -name 'agent-*.jsonl'; } 2>/dev/null || true)
+    [ -n "$files" ] || { echo "대화 기록을 찾지 못했다: $projects/*/$sid.jsonl" >&2; exit 1; }
+    while IFS= read -r f; do
+      grep -qF "\"tool_use_id\":\"$tu\"" "$f" || continue
+      grep -F "\"tool_use_id\":\"$tu\"" "$f" | jq -r --arg tu "$tu" 'select(.type == "user") | .message.content[]? | select(.type == "tool_result" and .tool_use_id == $tu) | .content | if type == "string" then . else (map(.text? // "") | join("\n")) end'
+      exit 0
+    done <<< "$files"
+    echo "출력을 찾지 못했다(아직 실행 중이거나 기록이 지워졌다): $tu" >&2; exit 1
+
+# 백그라운드 Bash(run_in_background)의 출력 끝부분. ID: exec_id | task id | latest
+bg id="latest" n="50":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    IFS=$'\t' read -r task sid < <({{db}} -list -separator $'\t' -noheader -c "SELECT s.background_task_id, c.session_id FROM exec_status s JOIN all_exec_command c USING (exec_id) WHERE s.background_task_id IS NOT NULL AND ('{{id}}' = 'latest' OR s.exec_id LIKE '{{id}}%' OR s.background_task_id = '{{id}}') ORDER BY c.started_at DESC LIMIT 1") || true
+    [ -n "${task:-}" ] || { echo "백그라운드 실행을 찾지 못했다: {{id}}" >&2; exit 1; }
+    p=$(ls /private/tmp/claude-"$(id -u)"/*/"$sid"/tasks/"$task".output /tmp/claude-"$(id -u)"/*/"$sid"/tasks/"$task".output 2>/dev/null | head -1 || true)
+    [ -n "$p" ] || { echo "출력 파일이 없다(세션 임시 폴더가 지워졌다): task $task, session $sid" >&2; exit 1; }
+    echo "== $p" >&2
+    tail -n '{{n}}' "$p"
+
+# 세션의 하위 에이전트(workflow 포함)별 상태·마지막 행동·Bash 실행 수. session: current | 세션 ID 앞부분 | latest
+agents session="current":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    projects=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
+    s='{{session}}'
+    [ "$s" = current ] && s=${CLAUDE_CODE_SESSION_ID:-latest}
+    if [ "$s" = latest ]; then dir=$(ls -dt "$projects"/*/*/subagents 2>/dev/null | head -1 || true)
+    else dir=$(ls -d "$projects"/*/"$s"*/subagents 2>/dev/null | head -1 || true); fi
+    [ -n "$dir" ] || { echo "하위 에이전트 기록이 없다: $s" >&2; exit 1; }
+    sid=$(basename "$(dirname "$dir")")
+    echo "== session $sid" >&2
+    stats=$({{db}} -list -separator $'\t' -noheader -c "SELECT agent_id, count(*), count(*) FILTER (WHERE outcome = 'failed'), count(*) FILTER (WHERE hidden_failure) FROM exec_metrics WHERE session_id = '$sid' AND agent_id IS NOT NULL GROUP BY 1")
+    finished=$(cat "$dir"/workflows/*/journal.jsonl 2>/dev/null | jq -r 'select(.type == "result") | .agentId' || true)
+    now=$(date +%s)
+    {
+      printf 'AGENT\tSTATE\tLAST\tAGO\tBASH\tFAIL\tHIDDEN\tLABEL\tLAST TOOL\n'
+      find "$dir" -name 'agent-*.jsonl' | while IFS= read -r f; do
+        id=$(basename "$f" .jsonl); id=${id#agent-}
+        meta="${f%.jsonl}.meta.json"
+        label=$(jq -r '[.workflowPhase, (.description // .agentType)] | map(select(. != null)) | join(" / ")' "$meta" 2>/dev/null || echo "?")
+        state=진행
+        { [ "$(jq -r '.finished // false' "$meta" 2>/dev/null)" = true ] || grep -qx "$id" <<< "$finished"; } && state=완료
+        m=$(date -r "$f" +%s)
+        last=$(tail -n 80 "$f" | jq -rs '[.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")] | last // empty | .name + ": " + ((.input.description // .input.command // .input.file_path // .input.pattern // .input.query // "") | tostring | gsub("[\\n\\t]"; " ") | .[0:70])' 2>/dev/null || true)
+        st=$(grep "^$id"$'\t' <<< "$stats" || true)
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$m" "${id:0:8}" "$state" "$(date -r "$f" +%H:%M:%S)" "$(( (now - m) / 60 ))m" "$(b=$(cut -f2 <<< "$st"); echo "${b:-0}")" "$(b=$(cut -f3 <<< "$st"); echo "${b:-0}")" "$(b=$(cut -f4 <<< "$st"); echo "${b:-0}")" "${label:-?}"$'\t'"${last:--}"
+      done | sort -n | cut -f2-
+    } | column -t -s $'\t'

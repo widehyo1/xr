@@ -76,9 +76,12 @@ enum Cmd {
         /// 이 디렉터리 아래에서 실행된 것만
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// A단계(hook)도 보인다
+        /// A단계(hook)도 보인다. Claude 프로세스가 사라진 기록은 뺀다
         #[arg(long, short)]
         all: bool,
+        /// -a에서 Claude 프로세스가 사라진 A단계 기록도 보인다 (xr gc가 lost로 정리한다)
+        #[arg(long)]
+        stale: bool,
     },
     /// 실행 중인 B단계 개수 (statusline용)
     Count,
@@ -954,7 +957,7 @@ fn hook_pre(p: &Value) -> Result<()> {
     if !tool_use_id.is_empty() {
         let entry = json!({
             "exec_id": exec_id, "tier": "A", "tool_use_id": tool_use_id, "session_id": p["session_id"],
-            "started_at": started, "cwd": cwd, "command": command, "claude_pid": claude_pid,
+            "started_at": started, "cwd": cwd, "command": command, "claude_pid": claude_pid, "agent_id": p["agent_id"],
             "cmd_head": norm.head, "exit_masked": norm.masked,
         });
         fs::write(r.join("run/a").join(safe_name(tool_use_id)), serde_json::to_vec(&entry)?)?;
@@ -1390,14 +1393,17 @@ fn elapsed(started: &str) -> String {
     }
 }
 
-fn ps(as_json: bool, cwd: Option<PathBuf>, all: bool) -> Result<()> {
+fn ps(as_json: bool, cwd: Option<PathBuf>, all: bool, stale: bool) -> Result<()> {
     let r = ensure_dirs()?;
     let mut rows = running_b()?;
     if all {
         for (_, mut e) in read_entries(&r.join("run/a")) {
             let pid = e["claude_pid"].as_i64().unwrap_or(0) as i32;
-            e["alive"] = json!(pid == 0 || pid_alive(pid));
-            rows.push(e);
+            let alive = pid == 0 || pid_alive(pid);
+            e["alive"] = json!(alive);
+            if alive || stale {
+                rows.push(e);
+            }
         }
     }
     if let Some(c) = cwd {
@@ -1412,13 +1418,14 @@ fn ps(as_json: bool, cwd: Option<PathBuf>, all: bool) -> Result<()> {
         println!("실행 중인 작업 없음");
         return Ok(());
     }
-    println!("{:<26} {:<4} {:<6} {:>8}  {:<40} COMMAND", "EXEC_ID", "TIER", "ALIVE", "ELAPSED", "CWD");
+    println!("{:<26} {:<4} {:<8} {:<6} {:>8}  {:<40} COMMAND", "EXEC_ID", "TIER", "AGENT", "ALIVE", "ELAPSED", "CWD");
     for e in &rows {
         let cwd = e["cwd"].as_str().unwrap_or("").replace(&home().to_string_lossy().into_owned(), "~");
         println!(
-            "{:<26} {:<4} {:<6} {:>8}  {:<40} {}",
+            "{:<26} {:<4} {:<8} {:<6} {:>8}  {:<40} {}",
             e["exec_id"].as_str().unwrap_or("?"),
             e["tier"].as_str().unwrap_or("?"),
+            e["agent_id"].as_str().map_or("-".to_string(), |a| a.chars().take(8).collect()),
             if e["alive"].as_bool().unwrap_or(false) { "yes" } else { "NO" },
             elapsed(e["started_at"].as_str().unwrap_or("")),
             truncate(&cwd, 40),
@@ -1618,7 +1625,7 @@ fn main() {
         Cmd::Begin { pid, log, detail, argv } => begin(pid, log, detail, argv),
         Cmd::End { exec_id, state, exit_code, detail } => end(&exec_id, &state, exit_code, detail),
         Cmd::Record => record(),
-        Cmd::Ps { json, cwd, all } => ps(json, cwd, all),
+        Cmd::Ps { json, cwd, all, stale } => ps(json, cwd, all, stale),
         Cmd::Count => count(),
         Cmd::LogPath { target, all } => log_path(&target, all),
         Cmd::Gc { keep_days, json } => gc(keep_days, json),

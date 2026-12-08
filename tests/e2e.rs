@@ -200,6 +200,22 @@ fn hook_records_turn_fingerprint_and_hidden_error() {
     assert_eq!(last["error_class"], "path_missing");
 }
 
+#[test]
+fn ps_all_shows_agent_and_hides_stale_a() {
+    let h = home("ps-a");
+    let pre = r#"{"tool_name":"Bash","tool_use_id":"toolu_live","session_id":"s1","agent_id":"a1234567890","cwd":"/tmp","tool_input":{"command":"sleep 5"}}"#;
+    assert!(xr(&h, &["hook", "pre"], Some(pre)).status.success());
+    // Claude 프로세스가 사라진 기록: 있을 수 없는 pid
+    let dead = r#"{"exec_id":"DEAD","tier":"A","tool_use_id":"toolu_dead","started_at":"2020-01-01T00:00:00Z","cwd":"/tmp","command":"old","claude_pid":2147483646}"#;
+    fs::write(h.join("run/a/toolu_dead"), dead).unwrap();
+    let text = |args: &[&str]| String::from_utf8(xr(&h, args, None).stdout).unwrap();
+    let shown = text(&["ps", "-a"]);
+    assert!(shown.contains("a1234567 ") && shown.contains("sleep 5"), "{shown}");
+    assert!(!shown.contains("DEAD"), "{shown}");
+    assert!(text(&["ps", "-a", "--stale"]).contains("DEAD"));
+    assert!(!text(&["ps"]).contains("sleep 5"));
+}
+
 fn begin_id(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap().trim().split_once('\t').unwrap().0.to_string()
 }

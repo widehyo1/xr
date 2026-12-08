@@ -83,15 +83,17 @@ xr end "$id" --state $([ $rc -eq 0 ] && echo succeeded || echo failed) --exit-co
 
 | 레시피 | 하는 일 |
 | --- | --- |
-| `xj ps [-a] [--json]` | 실행 중 목록. `-a`는 끝나지 않은 A단계도 |
+| `xj ps [-a] [--stale] [--json]` | 실행 중 목록. `-a`는 끝나지 않은 A단계도(에이전트 열 포함), `--stale`은 Claude 프로세스가 사라진 A단계 기록도 |
 | `xj here` | 지금 디렉터리 아래에서 실행 중인 것만 |
 | `xj tail [ID\|latest\|pick]` | 로그를 따라 보기(끝나지 않는다, 사람용) |
 | `xj log [ID] [N]` | 로그 끝 N줄만 출력하고 끝난다(에이전트용) |
 | `xj recent [N] [A\|B]` | 최근 실행 목록 |
 | `xj show [ID]` | 명령, 상태 이력, 스크립트, 로그 |
-| `xj env [ID] [정규식]` | 실행 시점 환경변수 |
+| `xj env [ID] [정규식]` | 실행 시점 환경변수 전부를 `KEY=VALUE` 줄로. 터미널이면 pager로 연다 |
 | `xj script [ID]` | 스크립트 원본 |
-| `xj output [ID]` | A단계 실행의 출력 (Claude Code 대화 기록에서 찾는다) |
+| `xj output [ID]` | A단계 실행의 출력. Claude Code 대화 기록에서 찾는다(하위 에이전트·workflow 에이전트 기록 포함) |
+| `xj bg [ID\|task id] [N]` | 백그라운드 Bash(`run_in_background`)의 출력 끝 N줄 |
+| `xj agents [세션\|latest]` | 세션의 하위 에이전트별 상태, 마지막 도구 호출, Bash 실행·실패 수 |
 | `xj turns [N]` | 최근 작업 단위(사용자 발화 1회): 벽시계 시간, 실행 수·시간, 실패, 가려진 실패 |
 | `xj fp [N] [정렬 열]` | 명령 지문별 횟수·시간(중앙값, p90)·실패 |
 | `xj hidden [N]` | 성공으로 기록됐지만 오류 문구가 있는 실행 |
