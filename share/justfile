@@ -1,7 +1,7 @@
 # xr 전역 justfile. 데이터 디렉터리(XR_HOME, 기본 ~/.xr)에 설치되어 그 자리에서 실행된다.
 # 실행기: xj [레시피] [인자...]  (= just --justfile ~/.xr/justfile ...)
 # ID 자리에는 전체 exec_id, 앞부분(prefix), latest를 쓸 수 있다.
-# 필수: xr, just, duckdb, jq.  선택: fzf(tail pick), bat(script 강조).
+# 필수: xr, just, duckdb, jq.  선택: fzf(tail pick), bat 또는 batcat(script 강조).
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -72,7 +72,7 @@ env id="latest" grep="":
 script id="latest":
     #!/usr/bin/env bash
     set -euo pipefail
-    viewer=cat; command -v bat >/dev/null && viewer="bat --paging=never --style=header,grid"
+    viewer=cat; for b in bat batcat; do command -v $b >/dev/null && { viewer="$b --paging=never --style=header,grid"; break; }; done
     {{db}} -list -separator $'\t' -noheader -c "SELECT sha256, coalesce(path, '(' || kind || ')'), coalesce(interpreter, '') FROM script WHERE exec_id = {{replace(pick, '{ID}', id)}}" |
     while IFS=$'\t' read -r sha name interp; do
       echo "### $name  [$interp] sha256=${sha:0:12}"
@@ -142,7 +142,8 @@ doctor:
     set -uo pipefail
     ok() { printf '  ok    %s\n' "$1"; }; warn() { printf '  warn  %s\n' "$1"; }; bad() { printf '  FAIL  %s\n' "$1"; fail=1; }; fail=0
     for t in xr just duckdb jq; do command -v $t >/dev/null && ok "$t: $(command -v $t)" || bad "$t가 PATH에 없다"; done
-    for t in fzf bat; do command -v $t >/dev/null && ok "$t: $(command -v $t) (선택)" || warn "$t 없음 (선택)"; done
+    command -v fzf >/dev/null && ok "fzf: $(command -v fzf) (선택)" || warn "fzf 없음 (선택)"
+    b=$(command -v bat || command -v batcat) && ok "bat: $b (선택)" || warn "bat 없음 (선택)"
     xr hooks status | sed 's/^/        /'; xr hooks status >/dev/null && ok "Claude Code hook 등록됨" || warn "hook 미등록: xr hooks install (A단계 기록 안 됨)"
     [ -w spool ] && ok "spool 쓰기 가능: $XR_HOME/spool" || bad "spool에 쓸 수 없다"
     today=$(date +%F); pending=0

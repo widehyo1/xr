@@ -28,7 +28,9 @@ doctor:
     else bad "duckdb $(duckdb -version 2>/dev/null | cut -d' ' -f1)이 오래됐다: xj가 쓰는 -no-agent 옵션이 없다 (${err%%$'\n'*})" "$duck   # 그 뒤 $(command -v duckdb) 가 새 버전인지 확인"; fi
 
     # 없어도 install은 된다
-    for t in fzf bat; do if has $t; then ok "$t (선택)"; else warn "$t 없음 (선택)" "$pkg $t"; fi; done
+    if has fzf; then ok "fzf (선택)"; else warn "fzf 없음 (선택)" "$pkg fzf"; fi
+    # Debian·Ubuntu의 bat 패키지는 실행 파일 이름이 batcat이다
+    if has bat; then ok "bat (선택)"; elif has batcat; then ok "bat (선택, batcat)"; else warn "bat 없음 (선택)" "$pkg bat"; fi
 
     # just check에 필요한 것. clippy는 버전마다 잡는 것이 달라, 오래된 stable에서는 같은 코드가 실패할 수 있다
     if has cargo; then

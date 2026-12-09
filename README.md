@@ -24,7 +24,7 @@ A는 명령을 고치지 않는다. Bash 도구의 셸 상태(`cd` 유지 등)�
 
 ## 설치
 
-필수: Rust(cargo), [`just`](https://github.com/casey/just), [`duckdb`](https://duckdb.org) CLI, `jq`. 선택: `fzf`(`xj tail pick`), `bat`(`xj script` 강조).
+필수: Rust(cargo), [`just`](https://github.com/casey/just), [`duckdb`](https://duckdb.org) CLI, `jq`. 선택: `fzf`(`xj tail pick`), `bat`(`xj script` 강조, Debian·Ubuntu에서는 `batcat`).
 macOS와 Linux에서 동작한다(macOS에서는 `xr run`이 `caffeinate`로 잠자기를 막는다).
 
 ```sh
