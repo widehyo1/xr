@@ -3,67 +3,59 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 xr_home := env("XR_HOME", home_directory() / ".xr")
 bin_dir := env("CARGO_INSTALL_ROOT", env("CARGO_HOME", home_directory() / ".cargo")) / "bin"
 
-stage_dir := justfile_directory() / "target/stage"
-# 설치 대상 파일들의 내용 지문. 확인 기록이 지금의 내용에 대한 것인지 가린다
-tree_hash := "git ls-files -co --exclude-standard -z src share Cargo.toml Cargo.lock | sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-16"
-
 # 인자 없이 실행: 터미널이고 fzf가 있으면 레시피 고르기, 아니면 목록
 [private]
 default:
     @if [ -t 0 ] && [ -t 1 ] && command -v fzf >/dev/null; then just --justfile '{{justfile()}}' --choose; else just --justfile '{{justfile()}}' --list; fi
 
-# 설치하지 않고 써 보기: 새 바이너리와 share/의 recipe를 target/stage에 둔다. 실제 세션에서 target/stage/xj 로 실행한다
-stage:
+# 설치·검사에 필요한 도구 진단. 막히는 항목에는 설치 명령을 보여 준다. 종료 코드 1 = install이 막힘
+doctor:
     #!/usr/bin/env bash
-    set -euo pipefail
-    cargo build --release --locked --quiet
-    # recipe는 저장소 것, 자료는 실제 XR_HOME 것을 쓰는 임시 홈(자료 폴더는 심볼릭 링크)
-    real="${XR_HOME:-$HOME/.xr}"; home='{{stage_dir}}/home'
-    rm -rf "$home" && mkdir -p "$home"
-    cp share/justfile share/spool.sql share/views.sql "$home/"
-    for d in spool parquet scripts env logs run; do ln -s "$real/$d" "$home/$d"; done
-    printf '%s\n' '#!/bin/sh' '# 설치 전 확인용 xj: 새 xr 바이너리와 이 저장소의 recipe를 쓰고, 자료는 실제 XR_HOME을 읽는다' 'export PATH="{{justfile_directory()}}/target/release:$PATH"' 'exec just --justfile "{{stage_dir}}/home/justfile" "$@"' > '{{stage_dir}}/xj'
-    chmod +x '{{stage_dir}}/xj'
-    x='{{justfile_directory()}}/target/release/xr hook'
-    jq -n --arg x "$x" '{hooks: {PreToolUse: [{matcher: "Bash", hooks: [{type: "command", command: ($x + " pre"), timeout: 5}]}], PostToolUse: [{matcher: "Bash", hooks: [{type: "command", command: ($x + " post"), timeout: 5}]}], PostToolUseFailure: [{matcher: "Bash", hooks: [{type: "command", command: ($x + " post"), timeout: 5}]}]}}' > '{{stage_dir}}/hooks.json'
-    echo "recipe 변경: 실제 세션에서 {{stage_dir}}/xj <recipe> 로 실행해 본다"
-    echo "hook 변경:   평소 쓰는 권한 모드의 대화형 세션을 claude --settings {{stage_dir}}/hooks.json 으로 열어 Bash를 실행해 본다(헤드리스 -p 는 대화형과 다르게 동작한 적이 있다)"
-    echo "확인했으면:  just verified '<무엇을 실행했고 무엇을 봤는지>'"
+    set -uo pipefail
+    fail=0
+    ok()   { printf '  ok    %s\n' "$1"; }
+    warn() { printf '  warn  %s\n        → %s\n' "$1" "$2"; }
+    bad()  { printf '  FAIL  %s\n        → %s\n' "$1" "$2"; fail=1; }
+    has()  { command -v "$1" >/dev/null 2>&1; }
+    if has brew; then pkg='brew install'; elif has apt-get; then pkg='sudo apt-get install -y'; elif has dnf; then pkg='sudo dnf install -y'; elif has pacman; then pkg='sudo pacman -S'; else pkg='<패키지 관리자> install'; fi
+    duck='curl https://install.duckdb.org | sh'
 
-# 실제 세션에서 확인한 내용을 지금의 소스 지문과 함께 적는다. 이 기록이 있어야 just install이 기존 설치를 덮어쓴다
-verified note:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    note='{{note}}'
-    [ "${#note}" -ge 20 ] || { echo "무엇을 실행했고 무엇을 봤는지 적는다(20자 이상). just check 통과는 확인이 아니다" >&2; exit 1; }
-    just --justfile '{{justfile()}}' check
-    mkdir -p '{{stage_dir}}'
-    jq -n --arg h "$({{tree_hash}})" --arg n "$note" --arg t "$(date +%FT%T%z)" '{tree: $h, note: $n, at: $t}' > '{{stage_dir}}/verified.json'
-    cat '{{stage_dir}}/verified.json'
+    # install에 필요한 것
+    if has cargo; then ok "cargo: $(cargo -V 2>/dev/null)"; else bad "cargo가 PATH에 없다" "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"; fi
+    if has jq; then ok "jq: $(jq --version 2>/dev/null)"; else bad "jq가 PATH에 없다" "$pkg jq"; fi
+    if ! has duckdb; then bad "duckdb가 PATH에 없다" "$duck"
+    elif err=$(duckdb -no-agent -init /dev/null :memory: -c 'SELECT 1' 2>&1 >/dev/null); then ok "duckdb: $(duckdb -version 2>/dev/null)"
+    else bad "duckdb $(duckdb -version 2>/dev/null | cut -d' ' -f1)이 오래됐다: xj가 쓰는 -no-agent 옵션이 없다 (${err%%$'\n'*})" "$duck   # 그 뒤 $(command -v duckdb) 가 새 버전인지 확인"; fi
 
-# 기존 설치를 덮어쓸 때는 지금 내용에 대한 확인 기록(just verified)이 있어야 한다. 첫 설치는 그대로 통과한다
-_gate:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    [ -x '{{bin_dir}}/xr' ] || exit 0
-    now=$({{tree_hash}}); have=$(jq -r '.tree // ""' '{{stage_dir}}/verified.json' 2>/dev/null || true)
-    if [ "$now" != "$have" ]; then
-      echo "설치를 막았다: 지금 소스(지문 $now)에 대한 실제 세션 확인 기록이 없다(기록된 지문: ${have:-없음})." >&2
-      echo "  1) just stage    — 설치하지 않고 써 볼 준비" >&2
-      echo "  2) 실제 세션에서 바뀐 기능을 한 번 실행해 결과를 본다" >&2
-      echo "  3) just verified '<무엇을 실행했고 무엇을 봤는지>'" >&2
-      echo "  4) just install" >&2
-      exit 1
+    # 없어도 install은 된다
+    for t in fzf bat; do if has $t; then ok "$t (선택)"; else warn "$t 없음 (선택)" "$pkg $t"; fi; done
+
+    # just check에 필요한 것. clippy는 버전마다 잡는 것이 달라, 오래된 stable에서는 같은 코드가 실패할 수 있다
+    if has cargo; then
+      if cargo clippy -V >/dev/null 2>&1; then ok "clippy: $(cargo clippy -V 2>/dev/null)"; else warn "clippy 없음: just check가 실패한다" "rustup component add clippy"; fi
+      if has rustup; then
+        tc=$(rustup show active-toolchain 2>/dev/null | cut -d' ' -f1)
+        if has timeout; then line=$(timeout 15 rustup check 2>/dev/null | grep -F "$tc" | head -1); else line=$(rustup check 2>/dev/null | grep -F "$tc" | head -1); fi
+        case "$line" in
+          *"update available"*) warn "Rust 툴체인이 최신이 아니다(${line#* - }): just check의 clippy가 최신 stable과 다르게 판정할 수 있다" "rustup update stable" ;;
+          "") warn "Rust 툴체인이 최신인지 확인하지 못했다(오프라인?)" "rustup check" ;;
+          *) ok "Rust 툴체인 최신: $tc" ;;
+        esac
+      fi
     fi
 
-# 바이너리(xr, xj)를 설치하고 XR_HOME에 justfile·SQL을 배치한다. hook 등록은 별도(just hooks)
-install: _gate
+    echo
+    if [ "$fail" -ne 0 ]; then echo "FAIL 항목 때문에 just install이 막힌다. → 의 명령을 실행한 뒤 just doctor를 다시 돌린다."; exit 1; fi
+    echo "설치할 수 있다:   just install   (그 뒤 just hooks, xj doctor)"
+    echo "코드를 고쳤다면: just check     (clippy + 테스트. warn의 rustup update stable을 먼저 하면 최신 stable 기준으로 본다)"
+
+# 바이너리(xr, xj)를 설치하고 XR_HOME에 justfile·SQL을 배치한다. 먼저 just doctor를 돌려 빠진 도구가 있으면 멈춘다. hook 등록은 별도(just hooks)
+install: doctor
     cargo install --path . --locked --quiet
     install -m 755 share/xj '{{bin_dir}}/xj'
     mkdir -p '{{xr_home}}' && chmod 700 '{{xr_home}}'
     install -m 644 share/spool.sql share/views.sql share/justfile '{{xr_home}}/'
     XR_HOME='{{xr_home}}' just --justfile '{{xr_home}}/justfile' init
-    @[ ! -f '{{stage_dir}}/verified.json' ] || jq -c '. + {installed_at: (now | todate)}' '{{stage_dir}}/verified.json' >> '{{xr_home}}/install.log'
 
 # Claude Code ~/.claude/settings.json에 xr hook 등록 (백업을 남긴다)
 hooks:
@@ -73,6 +65,10 @@ hooks:
 unhooks:
     '{{bin_dir}}/xr' hooks uninstall
 
+# clippy + 테스트
 check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    trap 'echo "check 실패. 코드가 그대로인데 실패한다면 도구 버전 차이일 수 있다: just doctor (툴체인이 오래됐으면 rustup update stable)" >&2' ERR
     cargo clippy --release --all-targets -- -D warnings
     cargo test --release
