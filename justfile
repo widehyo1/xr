@@ -7,6 +7,11 @@ stage_dir := justfile_directory() / "target/stage"
 # 설치 대상 파일들의 내용 지문. 확인 기록이 지금의 내용에 대한 것인지 가린다
 tree_hash := "git ls-files -co --exclude-standard -z src share Cargo.toml Cargo.lock | sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-16"
 
+# 인자 없이 실행: 터미널이고 fzf가 있으면 레시피 고르기, 아니면 목록
+[private]
+default:
+    @if [ -t 0 ] && [ -t 1 ] && command -v fzf >/dev/null; then just --justfile '{{justfile()}}' --choose; else just --justfile '{{justfile()}}' --list; fi
+
 # 설치하지 않고 써 보기: 새 바이너리와 share/의 recipe를 target/stage에 둔다. 실제 세션에서 target/stage/xj 로 실행한다
 stage:
     #!/usr/bin/env bash
