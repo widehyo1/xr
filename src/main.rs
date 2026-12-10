@@ -913,7 +913,7 @@ fn command_metrics(n: &Norm, session: Option<&str>) -> Map<String, Value> {
 const ERROR_CLASSES: &[(&str, &str)] = &[
     ("resource", r"(?i)no space left on device|disk quota exceeded|cannot allocate memory|out of memory|\bMemoryError\b|\bOOMKilled\b|too many open files|too many connections|resource temporarily unavailable|rate limit|too many requests"),
     ("schema_guess", r"(?i)no such (column|table)|binder error|catalog error|unknown column|(column|relation|table) \S+ does not exist|KeyError|AttributeError|has no attribute"),
-    ("cli_usage", r"(?im)unrecognized arguments?|unknown (option|flag|command|subcommand)|invalid option|illegal option|unexpected argument|no such command|^usage: |error: argument "),
+    ("cli_usage", r"(?im)unrecognized arguments?|unknown (option|flag|command|subcommand)|invalid option|illegal option|unexpected argument|no such command|error: argument "),
     ("command_missing", r"command not found|ModuleNotFoundError|No module named|cannot find module"),
     ("path_missing", r"No such file or directory|cannot access|Not a directory"),
     ("shell_syntax", r"no matches found|syntax error|parse error|unexpected EOF|unexpected token|bad substitution|unterminated|unmatched"),
@@ -2528,6 +2528,9 @@ mod tests {
         assert_eq!(classify_error("(eval):1: no matches found: /x/*.db").unwrap().0, "shell_syntax");
         assert_eq!(classify_error("cat: nope: No such file or directory").unwrap().0, "path_missing");
         assert_eq!(classify_error("usage: tool [-h]\ntool: error: unrecognized arguments: --x").unwrap().0, "cli_usage");
+        // 도움말 출력(usage 줄만 있고 인자 오류 문구가 없음)은 인자 오류가 아니다
+        assert_eq!(classify_error("Usage: xr <COMMAND>\n\nCommands:\n  hook  Claude Code hook"), None);
+        assert_eq!(classify_error("usage: record-feedback add [-h] --agent {claude,codex}\n\noptions:\n  -h, --help"), None);
         assert_eq!(classify_error("all good\n3 passed"), None);
         assert_eq!(classify_error("test result: ok. 10 passed; 0 failed; 0 ignored"), None);
         assert_eq!(classify_error("2 passed, 1 failed").unwrap().0, "test_fail");
