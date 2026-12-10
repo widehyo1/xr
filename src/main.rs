@@ -28,6 +28,14 @@ const TURN_STALE_SECS: u64 = 7 * 24 * 3600;
 const NORM_MAX_CHARS: usize = 400;
 const SCAN_HEAD_BYTES: usize = 32 * 1024;
 const SCAN_TAIL_BYTES: usize = 16 * 1024;
+/// 같은 실패 차단: 같은 서명 연속 횟수, 성공 없이 쌓인 실패 횟수 (my-cubrid-skills patrol_state.py의 구조)
+const BREAKER_SAME: usize = 3;
+const BREAKER_TOTAL: usize = 6;
+const BREAKER_EXIT: i32 = 76;
+/// xr watch: 로그에서 읽는 끝부분, 실행별로 기억하는 줄 모양 수, heartbeat가 오래됐다고 보는 시간
+const WATCH_TAIL_BYTES: usize = 64 * 1024;
+const WATCH_MAX_SHAPES: usize = 3000;
+const WATCH_STALE_SECS: f64 = 300.0;
 
 #[derive(Parser)]
 #[command(name = "xr", version, about = "에이전트 실행 메타정보 기록기")]
@@ -54,13 +62,16 @@ enum Cmd {
         /// 실행 사유나 관문 설명
         #[arg(long)]
         detail: Option<String>,
+        /// 감독자가 스스로 보는 진전 선언(예: "quiet-max=180"). "none: 이유"이거나 없으면 xr watch가 본다
+        #[arg(long)]
+        progress: Option<String>,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
     /// B단계 실행 종료를 기록한다
     End {
         exec_id: String,
-        /// succeeded | failed | killed
+        /// succeeded | failed | killed | stalled(진전 선언을 못 지켜 끝냄)
         #[arg(long)]
         state: String,
         #[arg(long)]
@@ -156,6 +167,47 @@ enum Cmd {
         /// hook이 부를 xr 경로 (기본: 지금 실행 중인 xr)
         #[arg(long)]
         bin: Option<PathBuf>,
+    },
+    /// 같은 실패 차단: 이 디렉터리에서 같은 모양의 명령(B단계)이 같은 실패로 연속 3회, 또는 성공 없이 6회 실패했는지 본다
+    ///
+    /// 서명 = 정체 종류(stalled:…) | timeout(124) | 오류 분류(error_class) | exit:<코드>. 신호로 끝난 것과 lost는 세지 않는다.
+    /// 성공하거나 --reset하면 0부터 다시 센다. --json 없이 막힌 경우 종료 코드 76.
+    Breaker {
+        #[arg(long)]
+        json: bool,
+        /// 횟수를 0으로 돌린다(사람이 풀 때). 이유를 남긴다
+        #[arg(long)]
+        reset: Option<String>,
+        #[arg(long, default_value_t = 24)]
+        window_hours: i64,
+        /// 기준 디렉터리 (기본: 현재 디렉터리)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// 실행 중인 B단계의 로그를 한 번 보고, 새 줄 모양이 오래 없는 실행을 알린다(주기 실행은 launchd가 맡는다)
+    ///
+    /// 진전 선언이 있는 실행(begin --progress, "none"은 제외)은 감독자가 보므로 건너뛴다. 알리고 기록만 하며 실행을 끝내지 않는다.
+    Watch {
+        /// 한 번 돌고 끝난다(지금은 이 방식뿐이다)
+        #[arg(long)]
+        once: bool,
+        /// 새 줄 모양이 이 시간(초) 동안 없으면 알린다
+        #[arg(long, default_value_t = 600.0)]
+        threshold: f64,
+        /// macOS 알림을 띄우지 않는다(기록만)
+        #[arg(long)]
+        no_notify: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 끝난 B단계 로그를 다시 재서 "같은 줄 모양이 가장 길게 이어진 구간"을 실행별로 보인다(기준값을 정할 때 쓴다)
+    Stalls {
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        #[arg(long)]
+        json: bool,
     },
     /// 저장소 디렉터리와 빈 placeholder를 만든다
     Init,
@@ -511,9 +563,15 @@ fn record_scripts(exec_id: &str, found: Vec<Found>) -> Result<()> {
         }
         let store = r.join("scripts").join(&sha);
         if !store.exists() {
-            let mut file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&store)?;
-            file.write_all(&f.content)?;
-            append(obj(json!({"type": "script", "sha256": sha, "size": f.content.len(), "first_path": f.path})))?;
+            // 같은 스크립트를 동시에 시작한 다른 실행이 먼저 만들었으면 그것을 쓴다
+            match OpenOptions::new().create_new(true).write(true).mode(0o600).open(&store) {
+                Ok(mut file) => {
+                    file.write_all(&f.content)?;
+                    append(obj(json!({"type": "script", "sha256": sha, "size": f.content.len(), "first_path": f.path})))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         append(obj(json!({
             "type": "exec_script", "exec_id": exec_id, "sha256": sha,
@@ -731,7 +789,8 @@ fn classify_word(text: &str, quoted: bool, bare: &mut usize) -> String {
         return "<path>".into();
     }
     let has_digit = text.chars().any(|c| c.is_ascii_digit());
-    if (text.len() >= 8 && re(&HEX, r"^[0-9a-fA-F-]+$").is_match(text) && has_digit) || (text.len() >= 12 && has_digit) {
+    // 7자는 git 짧은 해시 길이다 (deploy.sh run 2a1f18c 와 run d6a8099 가 같은 모양이 되게)
+    if (text.len() >= 7 && re(&HEX, r"^[0-9a-fA-F-]+$").is_match(text) && has_digit) || (text.len() >= 12 && has_digit) {
         return "<id>".into();
     }
     if *bare < 2 && text.len() <= 24 && re(&PLAIN, r"^[A-Za-z][A-Za-z0-9_:-]*$").is_match(text) {
@@ -852,6 +911,7 @@ fn command_metrics(n: &Norm, session: Option<&str>) -> Map<String, Value> {
 
 /// 출력에서 찾는 오류 문구. 위에서부터 먼저 맞는 분류를 쓴다.
 const ERROR_CLASSES: &[(&str, &str)] = &[
+    ("resource", r"(?i)no space left on device|disk quota exceeded|cannot allocate memory|out of memory|\bMemoryError\b|\bOOMKilled\b|too many open files|too many connections|resource temporarily unavailable|rate limit|too many requests"),
     ("schema_guess", r"(?i)no such (column|table)|binder error|catalog error|unknown column|(column|relation|table) \S+ does not exist|KeyError|AttributeError|has no attribute"),
     ("cli_usage", r"(?im)unrecognized arguments?|unknown (option|flag|command|subcommand)|invalid option|illegal option|unexpected argument|no such command|^usage: |error: argument "),
     ("command_missing", r"command not found|ModuleNotFoundError|No module named|cannot find module"),
@@ -1084,18 +1144,34 @@ fn hook_session_start(p: &Value) -> Result<()> {
             None => true,
         })
         .collect();
-    if rows.is_empty() {
+    let watch = read_watch_state(&ensure_dirs()?);
+    let now = epoch();
+    // 검사기가 한 번이라도 돈 적이 있는데 heartbeat가 오래됐으면 멈춘 것이다
+    let watch_down = watch["heartbeat_at"].as_f64().map(|t| now - t).filter(|age| *age > WATCH_STALE_SECS);
+    if rows.is_empty() && watch_down.is_none() {
         return Ok(());
     }
-    let mut text = String::from("이 디렉터리에서 xr이 기록한, 아직 실행 중인 작업 (로그: `xj tail <exec_id>`, 목록: `xj ps`):\n");
+    let mut text = String::new();
+    if !rows.is_empty() {
+        text.push_str("이 디렉터리에서 xr이 기록한, 아직 실행 중인 작업 (로그: `xj tail <exec_id>`, 목록: `xj ps`):\n");
+    }
     for e in rows.iter().take(20) {
+        let id = e["exec_id"].as_str().unwrap_or("?");
+        let idle = watch["execs"][id]["last_new_at"].as_f64().map(|t| now - t).filter(|d| *d >= WATCH_STALE_SECS);
         text.push_str(&format!(
-            "- {} 시작 {} pid {} 로그 {}\n  {}\n",
-            e["exec_id"].as_str().unwrap_or("?"),
+            "- {} 시작 {} pid {} 로그 {}\n  {}\n{}",
+            id,
             e["started_at"].as_str().unwrap_or("?"),
             e["pid"],
             e["log"].as_str().unwrap_or("-"),
-            truncate(e["command"].as_str().unwrap_or(""), 200)
+            truncate(e["command"].as_str().unwrap_or(""), 200),
+            idle.map_or(String::new(), |d| format!("  새 줄 모양이 {}분째 없다(xr watch). 진행 중이라고 단정하지 말고 로그와 프로세스를 확인한다\n", (d / 60.0) as i64))
+        ));
+    }
+    if let Some(age) = watch_down {
+        text.push_str(&format!(
+            "xr watch 검사기가 {}분째 돌지 않았다. 실행 중인 작업의 정체를 알리지 못한다(확인: `launchctl print gui/$(id -u)/io.xr.watch`, 한 번 실행: `xr watch --once`).\n",
+            (age / 60.0) as i64
         ));
     }
     let out = json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}});
@@ -1112,15 +1188,15 @@ fn truncate(s: &str, n: usize) -> String {
     if flat.chars().count() <= n { flat } else { flat.chars().take(n).collect::<String>() + "…" }
 }
 
-fn begin(pid: Option<i32>, log: Option<PathBuf>, detail: Option<String>, argv: Vec<String>) -> Result<()> {
+fn begin(pid: Option<i32>, log: Option<PathBuf>, detail: Option<String>, progress: Option<String>, argv: Vec<String>) -> Result<()> {
     let pid = pid.unwrap_or_else(|| unsafe { libc::getppid() });
-    let (exec_id, log) = begin_inner(pid, log, detail, &argv)?;
+    let (exec_id, log) = begin_inner(pid, log, detail, progress, &argv)?;
     println!("{exec_id}\t{}", log.display());
     Ok(())
 }
 
 /// B단계 시작 기록. 감독 프로세스 pid를 registry에 남긴다. (exec_id, 로그 경로)
-fn begin_inner(pid: i32, log: Option<PathBuf>, detail: Option<String>, argv: &[String]) -> Result<(String, PathBuf)> {
+fn begin_inner(pid: i32, log: Option<PathBuf>, detail: Option<String>, progress: Option<String>, argv: &[String]) -> Result<(String, PathBuf)> {
     let r = ensure_dirs()?;
     let exec_id = new_id();
     let pgid = unsafe { libc::getpgid(pid) };
@@ -1135,7 +1211,7 @@ fn begin_inner(pid: i32, log: Option<PathBuf>, detail: Option<String>, argv: &[S
     let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
     let entry = json!({
         "exec_id": exec_id, "tier": "B", "pid": pid, "pid_start": pid_start(pid), "cwd": cwd,
-        "command": command, "log": log, "started_at": started, "session_id": session,
+        "command": command, "log": log, "started_at": started, "session_id": session, "progress": progress,
     });
     fs::write(r.join("run/b").join(format!("{exec_id}.json")), serde_json::to_vec(&entry)?)?;
     let env_sha = record_environ()?;
@@ -1145,7 +1221,7 @@ fn begin_inner(pid: i32, log: Option<PathBuf>, detail: Option<String>, argv: &[S
         "host": hostname(), "user": username(), "uid": unsafe { libc::getuid() },
         "cwd": cwd, "command": command, "argv": argv,
         "environ_sha256": env_sha, "environ_source": "process",
-        "pid": pid, "pgid": pgid, "run_in_background": false, "description": detail,
+        "pid": pid, "pgid": pgid, "run_in_background": false, "description": detail, "progress": progress,
     }));
     event.extend(command_metrics(&normalize_argv(argv), session.as_deref()));
     append(event)?;
@@ -1197,7 +1273,7 @@ fn run(limit: Option<f64>, grace: f64, log: Option<PathBuf>, detail: Option<Stri
         bail!("로그가 이미 있다: {}", p.display());
     }
     let me = std::process::id() as i32;
-    let (exec_id, log) = begin_inner(me, log, detail, &argv)?;
+    let (exec_id, log) = begin_inner(me, log, detail, None, &argv)?;
     let file = OpenOptions::new().create_new(true).append(true).mode(0o600).open(&log);
     let file = match file {
         Ok(f) => f,
@@ -1364,11 +1440,336 @@ fn hooks(action: &str, settings: Option<PathBuf>, bin: Option<PathBuf>) -> Resul
 }
 
 fn end(exec_id: &str, state: &str, exit_code: Option<i64>, detail: Option<String>) -> Result<()> {
-    if !["succeeded", "failed", "killed"].contains(&state) {
-        bail!("state는 succeeded | failed | killed 가운데 하나다");
+    if !["succeeded", "failed", "killed", "stalled"].contains(&state) {
+        bail!("state는 succeeded | failed | killed | stalled 가운데 하나다");
     }
-    append(obj(json!({"type": "status", "exec_id": exec_id, "state": state, "exit_code": exit_code, "detail": detail})))?;
-    let _ = fs::remove_file(ensure_dirs()?.join("run/b").join(format!("{}.json", safe_name(exec_id))));
+    let entry_path = ensure_dirs()?.join("run/b").join(format!("{}.json", safe_name(exec_id)));
+    // B단계 실패 분류: 로그 끝부분의 오류 문구 (A단계는 hook_post가 도구 출력으로 분류한다)
+    let found = if state == "failed" {
+        fs::read(&entry_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|e| e["log"].as_str().map(PathBuf::from))
+            .and_then(|p| read_tail(&p, SCAN_TAIL_BYTES))
+            .and_then(|t| classify_error(&t))
+    } else {
+        None
+    };
+    append(obj(json!({
+        "type": "status", "exec_id": exec_id, "state": state, "exit_code": exit_code, "detail": detail,
+        "error_class": found.as_ref().map(|(class, _)| *class),
+        "error_stream": found.as_ref().map(|_| "log"),
+        "error_line": found.as_ref().map(|(_, line)| line.as_str()),
+    })))?;
+    let _ = fs::remove_file(entry_path);
+    Ok(())
+}
+
+/// 파일의 끝 n바이트(깨진 글자는 바꿔 읽는다).
+fn read_tail(path: &Path, n: usize) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(n as u64))).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn epoch() -> f64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+// ---------- 같은 실패 차단 ----------
+
+/// 종료 상태 이벤트의 실패 서명. None이면 세지 않는다(성공, 신호, lost 등).
+fn failure_signature(s: &Value) -> Option<String> {
+    let code = s["exit_code"].as_i64();
+    let detail = s["detail"].as_str().unwrap_or_default();
+    match s["state"].as_str()? {
+        "stalled" => Some(format!("stalled:{}", detail.strip_prefix("stalled ").unwrap_or(detail))),
+        // run-long이 옛 xr에 남긴 정체 기록
+        "killed" if code == Some(75) && detail.starts_with("stalled") => Some(format!("stalled:{}", detail.strip_prefix("stalled ").unwrap_or(detail))),
+        "killed" if code == Some(124) => Some("timeout".into()),
+        "failed" if detail.starts_with("positive control") => Some("positive_control".into()),
+        "failed" => Some(s["error_class"].as_str().map(String::from).unwrap_or_else(|| format!("exit:{}", code.map_or("?".into(), |c| c.to_string())))),
+        _ => None,
+    }
+}
+
+fn breaker(as_json: bool, reset: Option<String>, window_hours: i64, cwd: Option<PathBuf>, argv: Vec<String>) -> Result<i32> {
+    let norm = normalize_argv(&argv);
+    let fp = fingerprint(&norm.norm);
+    let cwd = cwd.map_or_else(std::env::current_dir, Ok)?;
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd).to_string_lossy().into_owned();
+    if let Some(reason) = reset {
+        if reason.trim().is_empty() {
+            bail!("--reset 이유가 비었다");
+        }
+        append(obj(json!({"type": "retry_reset", "cmd_fp": fp, "cmd_norm": clip(&norm.norm, NORM_MAX_CHARS), "cwd": cwd, "reason": reason,
+            "session_id": std::env::var("CLAUDE_CODE_SESSION_ID").ok()})))?;
+        println!("같은 실패 횟수를 0으로 돌렸다: {} ({cwd})", norm.norm);
+        return Ok(0);
+    }
+    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(window_hours)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let recent = |e: &Value| e["ts"].as_str().is_some_and(|t| t >= cutoff.as_str());
+    let same_dir = |e: &Value| e["cwd"].as_str().is_some_and(|c| fs::canonicalize(c).map_or(c == cwd, |p| p.to_string_lossy() == cwd));
+    let ids: HashSet<String> = spool_events("command")?
+        .into_iter()
+        .filter(|c| c["tier"] == "B" && c["cmd_fp"] == fp.as_str() && recent(c) && same_dir(c))
+        .filter_map(|c| c["exec_id"].as_str().map(String::from))
+        .collect();
+    let logs: HashMap<String, String> = spool_events("log")?
+        .into_iter()
+        .filter_map(|l| Some((l["exec_id"].as_str()?.to_string(), l["path"].as_str()?.to_string())))
+        .filter(|(id, _)| ids.contains(id))
+        .collect();
+    // (시각, 실패면 Some(항목) / 성공·reset이면 None)
+    let mut timeline: Vec<(String, Option<Value>)> = Vec::new();
+    for s in spool_events("status")? {
+        let Some(id) = s["exec_id"].as_str().filter(|id| ids.contains(*id)) else { continue };
+        let ts = s["ts"].as_str().unwrap_or_default().to_string();
+        if s["state"] == "succeeded" {
+            timeline.push((ts, None));
+        } else if let Some(sig) = failure_signature(&s) {
+            timeline.push((ts.clone(), Some(json!({"exec_id": id, "ended_at": ts, "signature": sig, "exit_code": s["exit_code"], "log": logs.get(id)}))));
+        }
+    }
+    for r in spool_events("retry_reset")? {
+        if r["cmd_fp"] == fp.as_str() && r["cwd"] == cwd.as_str() && recent(&r) {
+            timeline.push((r["ts"].as_str().unwrap_or_default().to_string(), None));
+        }
+    }
+    timeline.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut failures: Vec<Value> = Vec::new();
+    for (_, item) in timeline {
+        match item {
+            Some(f) => failures.push(f),
+            None => failures.clear(),
+        }
+    }
+    let last_sig = failures.last().map(|f| f["signature"].clone());
+    let same = failures.iter().rev().take_while(|f| Some(&f["signature"]) == last_sig.as_ref()).count();
+    let reason = if same >= BREAKER_SAME {
+        Some(format!("same_signature_attempts>={BREAKER_SAME}"))
+    } else if failures.len() >= BREAKER_TOTAL {
+        Some(format!("total_failures>={BREAKER_TOTAL}"))
+    } else {
+        None
+    };
+    let shown: Vec<&Value> = failures.iter().rev().take(BREAKER_TOTAL).rev().collect();
+    if as_json {
+        println!("{}", json!({"ok": true, "schema_version": SCHEMA, "allowed": reason.is_none(), "reason": reason,
+            "cmd_norm": norm.norm, "cmd_fp": fp, "cwd": cwd, "same_signature": same, "failures": failures.len(),
+            "window_hours": window_hours, "recent": shown}));
+        return Ok(0);
+    }
+    println!("{}  ({cwd}, 최근 {window_hours}시간)", norm.norm);
+    println!("같은 실패 연속 {same}회(상한 {BREAKER_SAME}), 성공 없이 실패 {}회(상한 {BREAKER_TOTAL})", failures.len());
+    for f in shown {
+        println!("  {} {} {} exit={} {}", f["exec_id"].as_str().unwrap_or("?"), f["ended_at"].as_str().unwrap_or("?"),
+            f["signature"].as_str().unwrap_or("?"), f["exit_code"], f["log"].as_str().unwrap_or("-"));
+    }
+    match reason {
+        Some(r) => {
+            println!("막힘: {r}. 원인을 확인한 뒤 사람이 풀어 준다: xr breaker --reset '<이유>' -- <명령>");
+            Ok(BREAKER_EXIT)
+        }
+        None => Ok(0),
+    }
+}
+
+// ---------- 줄 모양과 주기 검사 ----------
+
+/// 시각·숫자·ID를 가린 줄 모양. run-long의 shape()와 같은 규칙이다.
+fn line_shape(line: &str) -> String {
+    static HEXISH: OnceLock<Regex> = OnceLock::new();
+    static NUMBER: OnceLock<Regex> = OnceLock::new();
+    let a = re(&HEXISH, r"\b[0-9a-fA-F]{7,}\b").replace_all(line, |c: &regex::Captures| {
+        if c[0].chars().any(|x| x.is_ascii_digit()) { "#".to_string() } else { c[0].to_string() }
+    });
+    let b = re(&NUMBER, r"\d+(?:[.:/-]\d+)*").replace_all(&a, "#");
+    b.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
+}
+
+fn read_watch_state(r: &Path) -> Value {
+    fs::read(r.join("run/watch.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}))
+}
+
+fn notify(title: &str, body: &str) {
+    let clean = |s: &str| s.replace(['"', '\\'], "'").replace('\n', " ");
+    let script = format!("display notification \"{}\" with title \"{}\"", clean(body), clean(title));
+    let _ = Command::new("/usr/bin/osascript").args(["-e", &script]).output();
+}
+
+fn watch(threshold: f64, with_notify: bool, as_json: bool) -> Result<()> {
+    if !(threshold > 0.0 && threshold.is_finite()) {
+        bail!("--threshold는 0보다 큰 초 단위 값이다");
+    }
+    let r = ensure_dirs()?;
+    let now = epoch();
+    let mut state = read_watch_state(&r);
+    let mut execs = state["execs"].as_object().cloned().unwrap_or_default();
+    // 검사기가 한동안 돌지 않았으면(잠자기 등) 그 시간은 정체로 세지 않는다
+    if let Some(gap) = state["heartbeat_at"].as_f64().map(|t| now - t).filter(|g| *g > 180.0) {
+        for e in execs.values_mut() {
+            for key in ["last_new_at", "last_output_at"] {
+                if let Some(t) = e[key].as_f64() {
+                    e[key] = json!(t + gap);
+                }
+            }
+        }
+    }
+    let rows: Vec<Value> = running_b()?.into_iter().filter(|e| e["alive"].as_bool().unwrap_or(false)).collect();
+    let live: HashSet<String> = rows.iter().filter_map(|e| e["exec_id"].as_str().map(String::from)).collect();
+    let mut suspects = Vec::new();
+    let mut watched = 0;
+    for e in &rows {
+        let (Some(id), Some(log)) = (e["exec_id"].as_str(), e["log"].as_str()) else { continue };
+        // 진전 선언이 있으면 감독자(run-long)가 본다
+        if e["progress"].as_str().is_some_and(|p| !p.trim().is_empty() && !p.starts_with("none")) {
+            execs.remove(id);
+            continue;
+        }
+        watched += 1;
+        let mut entry = execs.remove(id).unwrap_or_else(|| json!({"shapes": [], "last_new_at": now, "last_output_at": now, "bytes": 0, "alerted": []}));
+        let bytes = fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+        if entry["bytes"].as_u64() != Some(bytes) {
+            entry["bytes"] = json!(bytes);
+            entry["last_output_at"] = json!(now);
+            let mut seen: HashSet<String> = entry["shapes"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+            let before = seen.len();
+            for line in read_tail(Path::new(log), WATCH_TAIL_BYTES).unwrap_or_default().lines() {
+                let shape = line_shape(line);
+                if !shape.is_empty() && seen.len() < WATCH_MAX_SHAPES {
+                    seen.insert(sha256_hex(shape.as_bytes())[..12].to_string());
+                }
+            }
+            if seen.len() > before {
+                entry["last_new_at"] = json!(now);
+            }
+            let mut list: Vec<String> = seen.into_iter().collect();
+            list.sort();
+            entry["shapes"] = json!(list);
+        }
+        let idle = now - entry["last_new_at"].as_f64().unwrap_or(now);
+        if idle >= threshold {
+            let kind = if now - entry["last_output_at"].as_f64().unwrap_or(now) >= threshold { "quiet" } else { "flat" };
+            let command = truncate(e["command"].as_str().unwrap_or(""), 120);
+            let first = !entry["alerted"].as_array().is_some_and(|a| a.iter().any(|k| k == kind));
+            if first {
+                append(obj(json!({"type": "stall_suspected", "exec_id": id, "kind": kind, "idle_secs": idle as i64,
+                    "threshold_secs": threshold, "log": log, "command": command})))?;
+                if with_notify {
+                    let what = if kind == "quiet" { "출력이 없다" } else { "같은 모양의 줄만 나온다" };
+                    notify("xr: 진전 없는 실행", &format!("{}분째 {what}: {command} (xj tail {id})", (idle / 60.0) as i64));
+                }
+                if let Some(a) = entry["alerted"].as_array_mut() {
+                    a.push(json!(kind));
+                }
+            }
+            suspects.push(json!({"exec_id": id, "kind": kind, "idle_secs": idle as i64, "command": command, "log": log, "notified_now": first}));
+        }
+        execs.insert(id.to_string(), entry);
+    }
+    // 끝난 실행의 기록을 닫는다
+    let gone: Vec<String> = execs.keys().filter(|id| !live.contains(*id)).cloned().collect();
+    for id in gone {
+        if execs.remove(&id).is_some_and(|e| e["alerted"].as_array().is_some_and(|a| !a.is_empty())) {
+            append(obj(json!({"type": "stall_cleared", "exec_id": id, "detail": "exec ended"})))?;
+        }
+    }
+    state = json!({"heartbeat_at": now, "heartbeat": now_ts(), "threshold_secs": threshold, "execs": execs});
+    let path = r.join("run/watch.json");
+    let tmp = r.join(format!("run/watch.json.{}", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec(&state)?)?;
+    fs::rename(&tmp, &path)?;
+    if as_json {
+        println!("{}", json!({"ok": true, "schema_version": SCHEMA, "data": {"running": rows.len(), "watched": watched, "suspects": suspects}}));
+    } else {
+        println!("실행 중 {}개, 감시 {}개, 진전 없음 {}개", rows.len(), watched, suspects.len());
+        for s in &suspects {
+            println!("  {} {} {}분째  {}", s["exec_id"].as_str().unwrap_or("?"), s["kind"].as_str().unwrap_or("?"),
+                s["idle_secs"].as_i64().unwrap_or(0) / 60, s["command"].as_str().unwrap_or(""));
+        }
+    }
+    Ok(())
+}
+
+/// 로그에서 같은 줄 모양이 가장 길게 이어진 구간: (줄 수, 구간 시작 줄 번호, 처음 줄, 마지막 줄, 전체 줄 수, 모양 종류 수)
+fn longest_same_shape(text: &str) -> (usize, usize, String, String, usize, usize) {
+    let (mut best, mut best_at, mut best_first, mut best_last) = (0usize, 0usize, String::new(), String::new());
+    let (mut run, mut run_at, mut run_first, mut prev) = (0usize, 0usize, String::new(), String::new());
+    let mut shapes: HashSet<String> = HashSet::new();
+    let mut total = 0;
+    for (number, line) in text.lines().enumerate() {
+        let shape = line_shape(line);
+        if shape.is_empty() {
+            continue;
+        }
+        total += 1;
+        if shape == prev {
+            run += 1;
+        } else {
+            (run, run_at, run_first) = (1, number + 1, line.to_string());
+            prev = shape.clone();
+        }
+        if run > best {
+            (best, best_at, best_first, best_last) = (run, run_at, run_first.clone(), line.to_string());
+        }
+        shapes.insert(shape);
+    }
+    (best, best_at, best_first, best_last, total, shapes.len())
+}
+
+/// 줄 앞의 HH:MM:SS 두 개 사이의 초. 자정을 넘으면 하루를 더한다.
+fn clock_span(first: &str, last: &str) -> Option<i64> {
+    static CLOCK: OnceLock<Regex> = OnceLock::new();
+    let secs = |line: &str| -> Option<i64> {
+        let c = re(&CLOCK, r"(?:^|[ T\[])(\d{2}):(\d{2}):(\d{2})\b").captures(line)?;
+        Some(c[1].parse::<i64>().ok()? * 3600 + c[2].parse::<i64>().ok()? * 60 + c[3].parse::<i64>().ok()?)
+    };
+    let (a, b) = (secs(first)?, secs(last)?);
+    Some(if b >= a { b - a } else { b + 86400 - a })
+}
+
+fn stalls(days: i64, as_json: bool) -> Result<()> {
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let mut commands: HashMap<String, Value> = HashMap::new();
+    for c in spool_events("command")? {
+        if c["tier"] == "B" && c["ts"].as_str().is_some_and(|t| t >= cutoff.as_str()) && let Some(id) = c["exec_id"].as_str() {
+            commands.insert(id.to_string(), c);
+        }
+    }
+    let mut ended: HashMap<String, Value> = HashMap::new();
+    for s in spool_events("status")? {
+        if s["state"] != "running" && s["state"] != "deleted" && let Some(id) = s["exec_id"].as_str().filter(|id| commands.contains_key(*id)) {
+            ended.insert(id.to_string(), s);
+        }
+    }
+    let mut rows = Vec::new();
+    for l in spool_events("log")? {
+        let (Some(id), Some(path)) = (l["exec_id"].as_str(), l["path"].as_str()) else { continue };
+        let Some(c) = commands.get(id) else { continue };
+        let Ok(bytes) = fs::read(path) else { continue };
+        let (run, at, first, last, total, kinds) = longest_same_shape(&String::from_utf8_lossy(&bytes));
+        let end = ended.get(id);
+        let duration = end.and_then(|e| Some((chrono::DateTime::parse_from_rfc3339(e["ts"].as_str()?).ok()? - chrono::DateTime::parse_from_rfc3339(c["ts"].as_str()?).ok()?).num_seconds()));
+        rows.push(json!({"exec_id": id, "started_at": c["ts"], "state": end.map(|e| e["state"].clone()), "exit_code": end.map(|e| e["exit_code"].clone()),
+            "duration_secs": duration, "lines": total, "shapes": kinds, "same_shape_run": run, "run_start_line": at,
+            "run_span_secs": clock_span(&first, &last), "sample": truncate(&last, 100), "command": truncate(c["command"].as_str().unwrap_or(""), 100), "log": path}));
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse((r["run_span_secs"].as_i64().unwrap_or(-1), r["same_shape_run"].as_u64().unwrap_or(0))));
+    if as_json {
+        println!("{}", json!({"ok": true, "schema_version": SCHEMA, "data": rows}));
+        return Ok(());
+    }
+    println!("{:<26} {:<9} {:>7} {:>6} {:>6} {:>8}  COMMAND / 반복된 줄", "EXEC_ID", "STATE", "DUR", "LINES", "RUN", "RUN_SPAN");
+    let secs = |v: &Value| v.as_i64().map_or("-".to_string(), |s| format!("{}m{:02}s", s / 60, s % 60));
+    for r in rows.iter().filter(|r| r["same_shape_run"].as_u64().unwrap_or(0) >= 3) {
+        println!("{:<26} {:<9} {:>7} {:>6} {:>6} {:>8}  {}\n{:<26} {}", r["exec_id"].as_str().unwrap_or("?"), r["state"].as_str().unwrap_or("-"),
+            secs(&r["duration_secs"]), r["lines"], r["same_shape_run"], secs(&r["run_span_secs"]), r["command"].as_str().unwrap_or(""),
+            "", r["sample"].as_str().unwrap_or(""));
+    }
     Ok(())
 }
 
@@ -2031,7 +2432,7 @@ fn main() {
     let is_hook = matches!(cli.cmd, Cmd::Hook { .. });
     let result = match cli.cmd {
         Cmd::Hook { phase } => hook(&phase),
-        Cmd::Begin { pid, log, detail, argv } => begin(pid, log, detail, argv),
+        Cmd::Begin { pid, log, detail, progress, argv } => begin(pid, log, detail, progress, argv),
         Cmd::End { exec_id, state, exit_code, detail } => end(&exec_id, &state, exit_code, detail),
         Cmd::Record => record(),
         Cmd::Ps { json, cwd, here, all, stale } => ps(json, cwd, here, all, stale),
@@ -2042,6 +2443,9 @@ fn main() {
         Cmd::Gc { keep_days, json } => gc(keep_days, json),
         Cmd::Run { limit, grace, log, detail, argv } => run(limit, grace, log, detail, argv).map(|c| std::process::exit(c)),
         Cmd::Hooks { action, settings, bin } => hooks(&action, settings, bin).map(|c| std::process::exit(c)),
+        Cmd::Breaker { json, reset, window_hours, cwd, argv } => breaker(json, reset, window_hours, cwd, argv).map(|c| std::process::exit(c)),
+        Cmd::Watch { once: _, threshold, no_notify, json } => watch(threshold, !no_notify, json),
+        Cmd::Stalls { days, json } => stalls(days, json),
         Cmd::Init => ensure_dirs().map(|r| println!("{}", r.display())),
     };
     if let Err(err) = result {
@@ -2140,6 +2544,31 @@ mod tests {
         assert_eq!(post_warning("shell_syntax", "stdout", "|Young men and women, unmatched among warmongers", false), None);
         let long = "x".repeat(200_000) + "\nzsh: command not found: foo\n";
         assert_eq!(classify_error(&long).unwrap().0, "command_missing");
+    }
+
+    #[test]
+    fn shapes_lines_and_finds_repeats() {
+        assert_eq!(line_shape("10:12:59 진행 중 run 6"), line_shape("09:58:06  진행 중 run 12"));
+        assert_ne!(line_shape("진행 중 run 6"), line_shape("일시 정지: run 6"));
+        assert_eq!(line_shape("deploy 2a1f18c done"), "deploy # done");
+        assert_eq!(line_shape("the facade decided"), "the facade decided");
+        let text = "start\n09:58:06 진행 중 run 6\n09:59:13 진행 중 run 6\n10:12:59 진행 중 run 6\n끝\n";
+        let (run, at, first, last, total, kinds) = longest_same_shape(text);
+        assert_eq!((run, at, total, kinds), (3, 2, 5, 3));
+        assert_eq!(clock_span(&first, &last), Some(14 * 60 + 53));
+        assert_eq!(clock_span("23:59:50 a", "00:00:10 a"), Some(20));
+    }
+
+    #[test]
+    fn signs_failures_for_the_breaker() {
+        assert_eq!(failure_signature(&json!({"state": "stalled", "exit_code": 75, "detail": "stalled flat"})).unwrap(), "stalled:flat");
+        assert_eq!(failure_signature(&json!({"state": "killed", "exit_code": 124, "detail": "time limit"})).unwrap(), "timeout");
+        assert_eq!(failure_signature(&json!({"state": "killed", "exit_code": 143, "detail": "signal 15"})), None);
+        assert_eq!(failure_signature(&json!({"state": "failed", "exit_code": 1, "error_class": "resource"})).unwrap(), "resource");
+        assert_eq!(failure_signature(&json!({"state": "failed", "exit_code": 7})).unwrap(), "exit:7");
+        assert_eq!(failure_signature(&json!({"state": "succeeded", "exit_code": 0})), None);
+        assert_eq!(classify_error("write failed: No space left on device\nTraceback (most recent call last)").unwrap().0, "resource");
+        assert_eq!(norm("scripts/deploy_dev.sh run 2a1f18c"), norm("scripts/deploy_dev.sh run d6a8099"));
     }
 
     fn scratch(name: &str) -> PathBuf {

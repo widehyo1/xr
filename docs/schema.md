@@ -8,12 +8,17 @@
 | --- | --- | --- |
 | `command` | `exec_id`, `tier`(A\|B), `tool_use_id`, `session_id`, `agent`(claude\|codex\|human), `host`, `user`, `uid`, `cwd`, `command`, `argv`(B만), `environ_sha256`, `environ_source`(hook\|process), `pid`, `pgid`(B만), `run_in_background`, `description`, `agent_id`(A, 하위 에이전트), `turn_seq`, `turn_id`, `cmd_fp`, `cmd_norm`, `cmd_head`, `exit_masked` | 실행 시작 1회 |
 | `env` | `sha256`, `environ`(마스킹된 키→값) | 처음 보는 환경일 때 1회 |
-| `status` | `exec_id`, `state`, `exit_code`, `detail`, `duration_ms`(A), `background_task_id`(A), `stdout_bytes`·`stderr_bytes`·`error_class`·`error_stream`·`error_line`(A의 종료) | 상태가 바뀔 때마다 |
+| `status` | `exec_id`, `state`, `exit_code`, `detail`, `duration_ms`(A), `background_task_id`(A), `stdout_bytes`·`stderr_bytes`(A의 종료), `error_class`·`error_stream`·`error_line`(A의 종료, B의 `failed` 종료는 로그 끝부분으로 분류하고 `error_stream`은 `log`) | 상태가 바뀔 때마다. B의 `state`에는 `stalled`(감독자가 진전 선언을 못 지켜 끝냄, `detail`은 `stalled <종류>`)가 더 있다 |
 | `turn` | `turn_id`, `session_id`, `turn_seq`, `phase`(start\|end), `cwd`, `prompt_chars`(start) | 사용자 발화(start), 응답 종료(end) |
 | `script` | `sha256`, `size`, `first_path` | 처음 보는 스크립트 내용일 때 1회. 내용은 `scripts/<sha256>` |
 | `exec_script` | `exec_id`, `sha256`, `path`, `interpreter`, `kind`(file\|heredoc\|inline) | 실행이 쓴 스크립트마다 |
 | `log` | `exec_id`, `path`, `stream`(combined) | B단계 시작 |
 | `log_stat` | `exec_id`, `path`, `exists`, `bytes`, `mtime` | `xr gc`가 로그 상태 변화를 볼 때 |
+| `stall_suspected` | `exec_id`, `kind`(quiet\|flat), `idle_secs`, `threshold_secs`, `log`, `command` | `xr watch`가 새 줄 모양이 오래 없는 실행을 처음 볼 때(종류별 1회) |
+| `stall_cleared` | `exec_id`, `detail` | 알렸던 실행이 끝났을 때 |
+| `retry_reset` | `cmd_fp`, `cmd_norm`, `cwd`, `reason`, `session_id` | `xr breaker --reset`으로 같은 실패 횟수를 0으로 돌릴 때 |
+
+B단계 `command`에는 `progress`(감독자의 진전 선언, 없거나 `none: 이유`면 `xr watch`가 본다)가 더 있다. 세 이벤트(`stall_suspected`, `stall_cleared`, `retry_reset`)는 parquet로 옮기지 않고 spool에만 남는다.
 
 `exec_id`는 ULID(시간순 정렬 가능)다. A단계의 `tool_use_id`는 Claude Code 대화 기록의 `tool_use.id`와 같다.
 
@@ -60,3 +65,13 @@
 SELECT exec_id, command, exit_code FROM execs WHERE outcome = 'failed' AND started_at >= current_date;
 -- 특정 스크립트 내용이 쓰인 모든 실행
 SELECT exec_id, path FROM script WHERE sha256 LIKE 'ab08%';
+
+## 정체 감시와 같은 실패 차단
+
+| 명령 | 하는 일 | 상태 |
+| --- | --- | --- |
+| `xr watch --once` | 실행 중인 B단계의 로그 끝 64KB를 줄 모양(시각·숫자·ID를 `#`로 가린 줄)으로 바꿔, 새 모양이 `--threshold`초(기본 600) 동안 없으면 `stall_suspected`를 남기고 macOS 알림을 띄운다. 실행을 끝내지 않는다. 진전 선언이 있는 실행은 건너뛴다 | `run/watch.json`: `heartbeat_at`, 실행별 `shapes`(모양 hash), `last_new_at`, `last_output_at`, `bytes`, `alerted` |
+| `xr breaker -- ARGV` | 같은 디렉터리·같은 `cmd_fp`의 B단계가 최근 24시간에 같은 실패 서명으로 연속 3회, 또는 성공 없이 6회 끝났는지 본다. 성공과 `retry_reset`은 횟수를 0으로 돌린다 | spool의 `command`·`status`·`retry_reset` |
+| `xr stalls --days N` | 끝난 B단계 로그에서 같은 줄 모양이 가장 길게 이어진 구간(줄 수와, 줄 앞 `HH:MM:SS`의 차이) | 없음(로그를 다시 읽는다) |
+
+실패 서명은 `stalled:<종류>`, `timeout`(종료 코드 124), `positive_control`, `error_class`, `exit:<코드>` 순으로 정한다. 신호로 끝난 실행과 `lost`는 세지 않는다. 줄 모양 규칙은 `~/session-tools/run-long`의 `shape()`와 같아야 한다. 주기 실행은 `just watch-install`이 launchd(`io.xr.watch`, 60초)에 등록한다. 세션 시작 hook은 `run/watch.json`을 읽어 5분 넘게 새 모양이 없는 실행과, 5분 넘게 돌지 않은 검사기를 알린다.

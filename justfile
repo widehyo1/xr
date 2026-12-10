@@ -68,6 +68,25 @@ hooks:
 unhooks:
     '{{bin_dir}}/xr' hooks uninstall
 
+watch_label := "io.xr.watch"
+watch_plist := home_directory() / "Library/LaunchAgents" / watch_label + ".plist"
+
+# 주기 검사기(xr watch --once)를 launchd에 1분 간격으로 등록한다(macOS). 다시 부르면 내용을 갱신한다
+watch-install threshold="600":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "$(dirname '{{watch_plist}}')" '{{xr_home}}'
+    sed -e 's|@XR@|{{bin_dir}}/xr|g' -e 's|@THRESHOLD@|{{threshold}}|g' -e 's|@XR_HOME@|{{xr_home}}|g' share/io.xr.watch.plist > '{{watch_plist}}'
+    plutil -lint '{{watch_plist}}'
+    launchctl bootout "gui/$(id -u)/{{watch_label}}" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" '{{watch_plist}}'
+    launchctl print "gui/$(id -u)/{{watch_label}}" | grep -E 'state|run interval|last exit' || true
+
+# 주기 검사기 등록 해제
+watch-uninstall:
+    launchctl bootout "gui/$(id -u)/{{watch_label}}" 2>/dev/null || true
+    rm -f '{{watch_plist}}'
+
 check:
     cargo clippy --release --all-targets -- -D warnings
     cargo test --release

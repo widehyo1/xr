@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- xr 주기 검사기: 실행 중인 작업의 로그를 1분마다 한 번 보고, 새 줄 모양이 오래 없으면 알린다. 설치: just watch-install -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.xr.watch</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@XR@</string>
+        <string>watch</string>
+        <string>--once</string>
+        <string>--threshold</string>
+        <string>@THRESHOLD@</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>XR_HOME</key>
+        <string>@XR_HOME@</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>60</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>@XR_HOME@/run/watch.out</string>
+    <key>StandardErrorPath</key>
+    <string>@XR_HOME@/run/watch.err</string>
+</dict>
+</plist>

@@ -182,6 +182,23 @@ compact:
 gc *args:
     @xr gc {{args}}
 
+# 끝난 실행의 로그에서 같은 줄 모양(시각·숫자를 가린 줄)이 가장 길게 이어진 구간. RUN: 이어진 줄 수, RUN_SPAN: 그 줄들 앞 시각의 차이. --json 가능
+stalls days="7" *args:
+    @xr stalls --days {{days}} {{args}}
+
+# 실행 중인 작업을 한 번 검사한다(launchd가 1분마다 부르는 것과 같다). 새 줄 모양이 threshold초 동안 없는 실행을 알린다
+watch threshold="600" *args:
+    @xr watch --once --threshold {{threshold}} {{args}}
+
+# 주기 검사기의 상태: 마지막으로 돈 시각과 감시 중인 실행별 '새 줄 모양이 없던 시간'
+watch-state:
+    @jq -r '"heartbeat \(.heartbeat // "-") (\((now - (.heartbeat_at // now)) | floor)초 전)", (.execs // {} | to_entries[] | "  \(.key) 새 모양 없음 \((now - .value.last_new_at) | floor)초, 알림 \(.value.alerted | join(","))")' run/watch.json 2>/dev/null || echo "검사기가 돈 적이 없다 (xj watch)"
+
+# 같은 실패 차단 상태를 본다: 여기서 이 명령이 같은 실패로 몇 번 끝났나. 예: xj breaker scripts/deploy.sh run abc1234
+[no-cd]
+breaker +argv:
+    @xr breaker -- {{argv}}
+
 # 디렉터리와 빈 parquet placeholder 만들기 (설치 때 한 번)
 init:
     #!/usr/bin/env bash
