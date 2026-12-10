@@ -259,3 +259,138 @@ fn log_path_latest_is_scoped_to_caller() {
     assert!(!none.status.success());
     assert!(stdout(&none).is_empty());
 }
+
+fn select(home: &Path, args: &[&str], session: Option<&str>, dir: &Path) -> Output {
+    let mut all = vec!["select"];
+    all.extend_from_slice(args);
+    xr_in(home, &all, None, session, Some(dir))
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+#[test]
+fn select_here_picks_the_only_running_and_reports_several() {
+    let h = home("select");
+    let (da, db) = (h.join("a"), h.join("b"));
+    fs::create_dir_all(&da).unwrap();
+    fs::create_dir_all(&db).unwrap();
+    let pid = std::process::id().to_string(); // 살아 있는 pid: 실행 중으로 남는다
+    let begin = |dir: &Path, cmd: &str| begin_id(xr_in(&h, &["begin", "--pid", &pid, "--", cmd], None, None, Some(dir)));
+    let log = |id: &str| format!("{id}\t{}", h.join("logs").join(format!("{id}.log")).display());
+
+    // 실행 기록이 없으면 실패하고 아무것도 내놓지 않는다
+    let none = select(&h, &[], None, &da);
+    assert!(!none.status.success() && stdout(&none).is_empty());
+
+    // a에서 끝난 것 하나: 실행 중인 것이 없으면 가장 최근 것
+    let done = begin(&da, "true");
+    assert!(xr(&h, &["end", &done, "--state", "succeeded", "--exit-code", "0"], None).status.success());
+    assert_eq!(stdout(&select(&h, &[], None, &da)), log(&done));
+
+    // a에서 실행 중인 것 하나: 끝난 것이 더 있어도 그것을 고른다. 다른 디렉터리(b)의 실행에는 끌려가지 않는다
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let a1 = begin(&da, "sleep-a1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let b1 = begin(&db, "sleep-b1");
+    assert_eq!(stdout(&select(&h, &[], None, &da)), log(&a1));
+    assert_eq!(stdout(&select(&h, &[], None, &db)), log(&b1));
+    // 호출한 세션이 다른 곳에서 띄운 실행이 없으면 디렉터리 기준 그대로다
+    assert_eq!(stdout(&select(&h, &[], Some("S9"), &da)), log(&a1));
+
+    // 둘을 다 포함하는 위치에서는 고르지 않고 후보를 내놓는다(종료 코드 3)
+    let both = select(&h, &[], None, &h);
+    assert_eq!(both.status.code(), Some(3));
+    let text = stdout(&both);
+    assert!(text.contains(&a1) && text.contains(&b1) && !text.contains(&done), "{text}");
+    assert!(text.contains("sleep-a1") && text.contains("running"), "{text}");
+
+    // latest는 실행 중 여부와 상관없이 가장 늦게 시작한 것, 앞부분은 그 실행, 로그 없는 ID는 그대로
+    assert_eq!(stdout(&select(&h, &["latest"], None, &h)), log(&b1));
+    assert_eq!(stdout(&select(&h, &[&a1[..a1.len() - 4]], None, &db)), log(&a1));
+    assert_eq!(String::from_utf8_lossy(&select(&h, &["toolu_x"], None, &da).stdout), "toolu_x\t\n");
+
+    // --list: 실행 중인 것 다음에 끝난 것
+    let listed = stdout(&select(&h, &["--list"], None, &da));
+    let ids: Vec<&str> = listed.lines().map(|l| l.split('\t').next().unwrap()).collect();
+    assert_eq!(ids, vec![a1.as_str(), done.as_str()], "{listed}");
+}
+
+#[test]
+fn select_here_spans_worktrees_of_the_same_repo() {
+    let h = home("select-wt");
+    let (repo, wt, other) = (h.join("repo"), h.join("repo-wt"), h.join("other"));
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    let pid = std::process::id().to_string();
+    let in_wt = begin_id(xr_in(&h, &["begin", "--pid", &pid, "--", "deploy"], None, None, Some(&wt)));
+    let _elsewhere = begin_id(xr_in(&h, &["begin", "--pid", &pid, "--", "unrelated"], None, None, Some(&other)));
+    // 주 작업 폴더에서 불러도 worktree에서 띄운 실행이 "여기"다
+    assert!(stdout(&select(&h, &[], None, &repo)).starts_with(&in_wt));
+    let shown = String::from_utf8(xr_in(&h, &["ps", "--here", repo.to_str().unwrap()], None, None, None).stdout).unwrap();
+    assert!(shown.contains("deploy") && !shown.contains("unrelated"), "{shown}");
+}
+
+fn http_get(port: u16, target: &str, host: &str) -> (u16, String) {
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(s, "GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut s, &mut raw).unwrap();
+    let code = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (code, raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
+}
+
+#[test]
+fn serve_lists_execs_and_reads_logs_on_loopback_only() {
+    let h = home("serve");
+    let pid = std::process::id().to_string();
+    let id = begin_id(xr_in(&h, &["begin", "--pid", &pid, "--", "job"], None, None, Some(&h)));
+    fs::write(h.join("logs").join(format!("{id}.log")), "=== 1. 준비\nline two\n=== 2. 실행\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xr"))
+        .args(["serve", "--port", "0", "--cwd", h.to_str().unwrap()])
+        .env("XR_HOME", &h)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+    let port: u16 = line.trim().trim_end_matches('/').rsplit(':').next().unwrap().parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let get = |t: &str| http_get(port, t, &host);
+    let json = |t: &str| serde_json::from_str::<Value>(&get(t).1).unwrap();
+
+    assert!(get("/").1.contains("<title>xr</title>"));
+    let list = json("/api/list");
+    assert_eq!(list["items"][0]["exec_id"], id.as_str());
+    assert_eq!(list["items"][0]["running"], true);
+    assert_eq!(json(&format!("/api/exec?id={id}"))["command"], "job");
+    let whole = json(&format!("/api/log?id={id}"));
+    assert_eq!(whole["text"], "=== 1. 준비\nline two\n=== 2. 실행\n");
+    // 이어 읽기: next부터는 새로 붙은 부분만
+    let next = whole["next"].as_u64().unwrap();
+    let mut f = fs::OpenOptions::new().append(true).open(h.join("logs").join(format!("{id}.log"))).unwrap();
+    f.write_all("more\n".as_bytes()).unwrap();
+    assert_eq!(json(&format!("/api/log?id={id}&from={next}"))["text"], "more\n");
+    let hits = json(&format!("/api/log?id={id}&grep=%5E%3D%3D%3D+"));
+    assert_eq!(hits["matches"], 2);
+    assert_eq!(hits["text"], "1:=== 1. 준비\n3:=== 2. 실행");
+    // 기록에 없는 ID·경로 밖 파일·다른 Host는 읽히지 않는다
+    assert_eq!(get("/api/log?id=nope").0, 404);
+    assert_eq!(get("/api/script?sha=..%2F..%2Fspool").0, 400);
+    assert_eq!(http_get(port, "/api/list", "evil.example").0, 403);
+    child.kill().unwrap();
+    let _ = child.wait();
+}

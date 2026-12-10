@@ -17,7 +17,7 @@ stage:
     rm -rf "$home" && mkdir -p "$home"
     cp share/justfile share/spool.sql share/views.sql "$home/"
     for d in spool parquet scripts env logs run; do ln -s "$real/$d" "$home/$d"; done
-    printf '%s\n' '#!/bin/sh' '# 설치 전 확인용 xj: 새 xr 바이너리와 이 저장소의 recipe를 쓰고, 자료는 실제 XR_HOME을 읽는다' 'export PATH="{{justfile_directory()}}/target/release:$PATH"' 'exec just --justfile "{{stage_dir}}/home/justfile" "$@"' > '{{stage_dir}}/xj'
+    printf '%s\n' '#!/bin/sh' '# 설치 전 확인용 xj: 새 xr 바이너리와 이 저장소의 recipe를 쓰고, 자료는 실제 XR_HOME을 읽는다' 'export PATH="{{justfile_directory()}}/target/release:$PATH"' 'export XR_HOME="{{stage_dir}}/home"' 'exec "{{justfile_directory()}}/share/xj" "$@"' > '{{stage_dir}}/xj'
     chmod +x '{{stage_dir}}/xj'
     x='{{justfile_directory()}}/target/release/xr hook'
     jq -n --arg x "$x" '{hooks: {PreToolUse: [{matcher: "Bash", hooks: [{type: "command", command: ($x + " pre"), timeout: 5}]}], PostToolUse: [{matcher: "Bash", hooks: [{type: "command", command: ($x + " post"), timeout: 5}]}], PostToolUseFailure: [{matcher: "Bash", hooks: [{type: "command", command: ($x + " post"), timeout: 5}]}]}}' > '{{stage_dir}}/hooks.json'

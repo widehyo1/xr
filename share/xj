@@ -1,3 +1,11 @@
 #!/bin/sh
 # xr 전역 justfile 실행기: xj [레시피] [인자...]
+# recipe 뒤의 --choose는 just가 가져가므로 pick으로 바꿔 넘긴다(xj log --choose). 맨 앞의 --choose는 recipe 고르기 그대로다
+first=1
+for a do
+  shift
+  [ "$first" = 0 ] && [ "$a" = --choose ] && a=pick
+  first=0
+  set -- "$@" "$a"
+done
 exec just --justfile "${XR_HOME:-$HOME/.xr}/justfile" "$@"

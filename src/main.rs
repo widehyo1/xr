@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -76,6 +77,9 @@ enum Cmd {
         /// 이 디렉터리 아래에서 실행된 것만
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// 이 디렉터리 아래이거나 같은 git 저장소(worktree 포함)에서 실행된 것만
+        #[arg(long)]
+        here: Option<PathBuf>,
         /// A단계(hook)도 보인다. Claude 프로세스가 사라진 기록은 뺀다
         #[arg(long, short)]
         all: bool,
@@ -91,6 +95,32 @@ enum Cmd {
         /// latest를 세션·디렉터리로 거르지 않고 전체에서 고른다
         #[arg(long)]
         all: bool,
+    },
+    /// 로그가 있는 실행 하나를 골라 "exec_id<TAB>로그경로"를 출력한다. 여럿이면 후보를 출력하고 종료 코드 3
+    ///
+    /// TARGET: here(기본) = 여기서 실행 중인 것. 하나면 그것, 없으면 여기서 가장 늦게 시작한 것.
+    /// latest = 여기서 가장 늦게 시작한 것. 그 밖에는 exec_id 또는 그 앞부분.
+    /// "여기" = 호출한 세션의 실행, 없으면 디렉터리 아래이거나 같은 git 저장소(worktree 포함)에서 실행된 것.
+    Select {
+        #[arg(default_value = "here")]
+        target: String,
+        /// 기준 디렉터리 (기본: 현재 디렉터리)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// 고르지 않고 여기의 후보(실행 중 + 최근 끝난 것)를 출력한다
+        #[arg(long)]
+        list: bool,
+        /// --list에서 끝난 실행을 몇 개까지 보일지
+        #[arg(long, default_value_t = 15)]
+        recent: usize,
+    },
+    /// 실행·스크립트·로그를 보는 읽기 전용 대시보드를 127.0.0.1에서 연다. 끝나지 않는다(Ctrl+C)
+    Serve {
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        /// "여기"의 기준 디렉터리 (기본: 현재 디렉터리)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
     },
     /// lost·deleted 판정, 로그 상태 갱신, 오래된 로그 삭제
     Gc {
@@ -1393,7 +1423,7 @@ fn elapsed(started: &str) -> String {
     }
 }
 
-fn ps(as_json: bool, cwd: Option<PathBuf>, all: bool, stale: bool) -> Result<()> {
+fn ps(as_json: bool, cwd: Option<PathBuf>, here: Option<PathBuf>, all: bool, stale: bool) -> Result<()> {
     let r = ensure_dirs()?;
     let mut rows = running_b()?;
     if all {
@@ -1409,6 +1439,10 @@ fn ps(as_json: bool, cwd: Option<PathBuf>, all: bool, stale: bool) -> Result<()>
     if let Some(c) = cwd {
         let c = fs::canonicalize(&c).unwrap_or(c);
         rows.retain(|e| e["cwd"].as_str().is_some_and(|x| Path::new(x).starts_with(&c)));
+    }
+    if let Some(h) = here {
+        let mut scope = Scope::new(h, None);
+        rows.retain(|e| scope.dir_matches(e["cwd"].as_str()));
     }
     if as_json {
         println!("{}", json!({"ok": true, "schema_version": SCHEMA, "data": rows}));
@@ -1522,6 +1556,381 @@ fn log_path(target: &str, all: bool) -> Result<()> {
     Ok(())
 }
 
+/// 디렉터리가 속한 git 저장소의 공용 .git 경로. worktree끼리는 같은 값이다.
+fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let out = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    Some(fs::canonicalize(&p).unwrap_or(p))
+}
+
+/// "여기"의 판정. 디렉터리 기준: 그 아래이거나 같은 git 저장소(worktree 포함).
+struct Scope {
+    dir: PathBuf,
+    repo: Option<PathBuf>,
+    session: Option<String>,
+    cache: HashMap<String, Option<PathBuf>>,
+}
+
+impl Scope {
+    fn new(dir: PathBuf, session: Option<String>) -> Self {
+        let dir = fs::canonicalize(&dir).unwrap_or(dir);
+        let repo = git_common_dir(&dir);
+        Scope { dir, repo, session, cache: HashMap::new() }
+    }
+
+    fn dir_matches(&mut self, cwd: Option<&str>) -> bool {
+        let Some(c) = cwd else { return false };
+        if Path::new(c).starts_with(&self.dir) {
+            return true;
+        }
+        if self.repo.is_none() {
+            return false;
+        }
+        let theirs = self.cache.entry(c.to_string()).or_insert_with(|| git_common_dir(Path::new(c)));
+        theirs.is_some() && *theirs == self.repo
+    }
+
+    fn session_matches(&self, sid: Option<&str>) -> bool {
+        self.session.is_some() && sid == self.session.as_deref()
+    }
+}
+
+/// 로그가 있는 실행 하나(후보)
+struct Cand {
+    exec_id: String,
+    log: String,
+    started: String,
+    cwd: Option<String>,
+    session: Option<String>,
+    command: String,
+    state: String,
+    running: bool,
+}
+
+impl Cand {
+    fn line(&self) -> String {
+        let started = chrono::DateTime::parse_from_rfc3339(&self.started)
+            .map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+            .unwrap_or_else(|_| "?".into());
+        let cwd = self.cwd.as_deref().unwrap_or("").replace(&home().to_string_lossy().into_owned(), "~");
+        let state = if self.running { format!("running {}", elapsed(&self.started)) } else { self.state.clone() };
+        format!("{}\t{}\t{}\t{}\t{}", self.exec_id, state, started, cwd, truncate(&self.command, 100).replace('\t', " "))
+    }
+}
+
+/// 로그 기록이 있는 실행 전부, 늦게 시작한 것이 앞.
+fn log_candidates() -> Result<Vec<Cand>> {
+    let mut cmds: HashMap<String, Value> = HashMap::new();
+    for c in spool_events("command")? {
+        if let Some(id) = c["exec_id"].as_str() {
+            cmds.insert(id.to_string(), c);
+        }
+    }
+    let mut states: HashMap<String, String> = HashMap::new();
+    for s in spool_events("status")? {
+        if let (Some(id), Some(st)) = (s["exec_id"].as_str(), s["state"].as_str()) {
+            states.insert(id.to_string(), st.to_string());
+        }
+    }
+    let running: HashSet<String> = running_b()?
+        .iter()
+        .filter(|e| e["alive"].as_bool().unwrap_or(false))
+        .filter_map(|e| e["exec_id"].as_str().map(String::from))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for l in spool_events("log")? {
+        let Some(id) = l["exec_id"].as_str() else { continue };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let c = cmds.get(id);
+        let text = |k: &str| c.and_then(|c| c[k].as_str()).map(String::from);
+        out.push(Cand {
+            exec_id: id.to_string(),
+            log: l["path"].as_str().unwrap_or_default().to_string(),
+            started: l["ts"].as_str().unwrap_or_default().to_string(),
+            cwd: text("cwd"),
+            session: text("session_id"),
+            command: text("command").unwrap_or_default(),
+            state: states.get(id).cloned().unwrap_or_else(|| "?".into()),
+            running: running.contains(id),
+        });
+    }
+    out.sort_by(|a, b| b.started.cmp(&a.started));
+    Ok(out)
+}
+
+/// 종료 코드: 0 = 하나를 골랐다, 3 = 여럿이라 고르지 못했다(후보를 stdout에 출력).
+fn select(target: &str, cwd: Option<PathBuf>, list: bool, recent: usize) -> Result<i32> {
+    ensure_dirs()?;
+    let all = log_candidates()?;
+    let pick = |c: &Cand| {
+        println!("{}\t{}", c.exec_id, c.log);
+        Ok(0)
+    };
+    if !list && target != "here" && target != "latest" {
+        // exec_id 또는 앞부분. 로그 기록이 없으면(A단계 등) 그대로 돌려준다
+        return match all.iter().find(|c| c.exec_id.starts_with(target)) {
+            Some(c) => pick(c),
+            None => {
+                println!("{target}\t");
+                Ok(0)
+            }
+        };
+    }
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty());
+    let mut scope = Scope::new(cwd.map_or_else(std::env::current_dir, Ok)?, session);
+    // 호출한 세션의 실행이 있으면 그것만, 없으면 디렉터리·저장소 기준
+    let own: Vec<&Cand> = all.iter().filter(|c| scope.session_matches(c.session.as_deref())).collect();
+    let near: Vec<&Cand> = all.iter().filter(|c| scope.dir_matches(c.cwd.as_deref())).collect();
+    let narrow = |f: &dyn Fn(&Cand) -> bool| -> Vec<&Cand> {
+        let mine: Vec<&Cand> = own.iter().copied().filter(|c| f(c)).collect();
+        if mine.is_empty() { near.iter().copied().filter(|c| f(c)).collect() } else { mine }
+    };
+    let running = narrow(&|c| c.running);
+    if list {
+        let mut ended = narrow(&|c| !c.running);
+        ended.truncate(recent);
+        for c in running.iter().chain(ended.iter()) {
+            println!("{}", c.line());
+        }
+        return Ok(0);
+    }
+    if target == "here" {
+        match running.len() {
+            1 => {
+                eprintln!("here = {} (실행 중)", running[0].exec_id);
+                return pick(running[0]);
+            }
+            0 => {}
+            n => {
+                eprintln!("여기서 실행 중인 작업이 {n}개다");
+                for c in &running {
+                    println!("{}", c.line());
+                }
+                return Ok(3);
+            }
+        }
+    }
+    let Some(c) = narrow(&|_| true).first().copied() else {
+        bail!("{}와 같은 저장소에서 기록된 로그가 없다 (전체 목록: xj recent 20 B)", scope.dir.display());
+    };
+    let note = if target == "here" { "여기서 실행 중인 작업이 없어 가장 최근 것" } else { "가장 최근 것" };
+    eprintln!("{target} = {} ({note}, {})", c.exec_id, if c.running { "running" } else { c.state.as_str() });
+    pick(c)
+}
+
+const DASHBOARD: &str = include_str!("../share/dashboard.html");
+const LOG_TAIL_BYTES: u64 = 256 * 1024;
+const LOG_CHUNK_BYTES: u64 = 1024 * 1024;
+const GREP_MAX_LINES: usize = 2000;
+
+impl Cand {
+    fn to_json(&self, here: bool) -> Value {
+        json!({
+            "exec_id": self.exec_id, "running": self.running, "state": self.state, "started_at": self.started,
+            "cwd": self.cwd, "session_id": self.session, "command": self.command, "log": self.log, "here": here,
+        })
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 3 <= b.len() && s.is_char_boundary(i + 1) && s.is_char_boundary(i + 3) => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                Ok(v) => {
+                    out.push(v);
+                    i += 2;
+                }
+                Err(_) => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 로그의 일부. from이 없으면 끝부분, 있으면 그 위치부터(따라 읽기). grep이 있으면 전체에서 맞는 줄만.
+fn api_log(c: &Cand, q: &HashMap<String, String>) -> Result<Value> {
+    let mut f = File::open(&c.log).with_context(|| format!("로그 파일을 열 수 없다: {}", c.log))?;
+    let size = f.metadata()?.len();
+    if let Some(pat) = q.get("grep").filter(|p| !p.is_empty()) {
+        let re = Regex::new(pat).map_err(|e| anyhow::anyhow!("정규식 오류: {e}"))?;
+        let mut raw = Vec::new();
+        f.read_to_end(&mut raw)?;
+        let text = String::from_utf8_lossy(&raw);
+        let hits: Vec<String> = text.lines().enumerate().filter(|(_, l)| re.is_match(l)).map(|(i, l)| format!("{}:{l}", i + 1)).collect();
+        let shown = hits.len().min(GREP_MAX_LINES);
+        return Ok(json!({"size": size, "matches": hits.len(), "truncated": hits.len() > shown, "text": hits[hits.len() - shown..].join("\n")}));
+    }
+    let from = match q.get("from").and_then(|v| v.parse::<u64>().ok()) {
+        Some(n) if n <= size => n,
+        Some(_) => 0, // 파일이 줄었다: 처음부터
+        None => size.saturating_sub(LOG_TAIL_BYTES),
+    };
+    f.seek(SeekFrom::Start(from))?;
+    let mut raw = Vec::new();
+    f.take(LOG_CHUNK_BYTES).read_to_end(&mut raw)?;
+    // 여러 바이트 문자 중간에서 끊지 않는다: 끝의 미완성 바이트는 다음 요청으로 넘긴다
+    let mut end = raw.len();
+    while end > 0 && end > raw.len().saturating_sub(4) && std::str::from_utf8(&raw[..end]).is_err_and(|e| e.error_len().is_none()) {
+        end -= 1;
+    }
+    Ok(json!({"size": size, "from": from, "next": from + end as u64, "text": String::from_utf8_lossy(&raw[..end])}))
+}
+
+fn api_exec(r: &Path, c: &Cand, here: bool) -> Result<Value> {
+    let mut v = c.to_json(here);
+    let mine = |kind: &str| -> Result<Vec<Value>> { Ok(spool_events(kind)?.into_iter().filter(|e| e["exec_id"].as_str() == Some(c.exec_id.as_str())).collect()) };
+    if let Some(cmd) = mine("command")?.pop() {
+        for k in ["argv", "description", "pid", "host", "agent", "agent_id"] {
+            v[k] = cmd[k].clone();
+        }
+    }
+    v["statuses"] = json!(mine("status")?);
+    let scripts: Vec<Value> = mine("exec_script")?
+        .into_iter()
+        .map(|mut e| {
+            let sha = e["sha256"].as_str().unwrap_or_default().to_string();
+            e["size"] = json!(fs::metadata(r.join("scripts").join(&sha)).map(|m| m.len()).ok());
+            e
+        })
+        .collect();
+    v["scripts"] = json!(scripts);
+    v["log_size"] = json!(fs::metadata(&c.log).map(|m| m.len()).ok());
+    Ok(v)
+}
+
+/// (상태 코드, content-type, 본문)
+fn route(r: &Path, base: &Path, path: &str, q: &HashMap<String, String>) -> Result<(u16, &'static str, Vec<u8>)> {
+    const JSON: &str = "application/json; charset=utf-8";
+    let ok = |v: Value| Ok((200, JSON, v.to_string().into_bytes()));
+    let mut scope = Scope::new(base.to_path_buf(), None);
+    match path {
+        "/" => Ok((200, "text/html; charset=utf-8", DASHBOARD.as_bytes().to_vec())),
+        "/api/list" => {
+            let all = q.get("scope").is_some_and(|s| s == "all");
+            let recent = q.get("recent").and_then(|v| v.parse::<usize>().ok()).unwrap_or(30);
+            let mut ended = 0;
+            let mut items = Vec::new();
+            for c in log_candidates()? {
+                let here = scope.dir_matches(c.cwd.as_deref());
+                if !all && !here {
+                    continue;
+                }
+                if !c.running {
+                    ended += 1;
+                    if ended > recent {
+                        continue;
+                    }
+                }
+                items.push(c.to_json(here));
+            }
+            items.sort_by_key(|i| !i["running"].as_bool().unwrap_or(false));
+            ok(json!({"dir": scope.dir, "repo": scope.repo, "items": items}))
+        }
+        "/api/exec" | "/api/log" => {
+            let id = q.get("id").map(String::as_str).unwrap_or("");
+            let Some(c) = log_candidates()?.into_iter().find(|c| c.exec_id == id) else {
+                return Ok((404, JSON, json!({"error": "그 exec_id의 로그 기록이 없다"}).to_string().into_bytes()));
+            };
+            if path == "/api/log" {
+                return match api_log(&c, q) {
+                    Ok(v) => ok(v),
+                    Err(e) => Ok((400, JSON, json!({"error": format!("{e:#}")}).to_string().into_bytes())),
+                };
+            }
+            let here = scope.dir_matches(c.cwd.as_deref());
+            ok(api_exec(r, &c, here)?)
+        }
+        "/api/script" => {
+            let sha = q.get("sha").map(String::as_str).unwrap_or("");
+            if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok((400, JSON, json!({"error": "sha256이 아니다"}).to_string().into_bytes()));
+            }
+            match fs::read(r.join("scripts").join(sha)) {
+                Ok(body) => Ok((200, "text/plain; charset=utf-8", body)),
+                Err(_) => Ok((404, JSON, json!({"error": "저장된 스크립트가 없다"}).to_string().into_bytes())),
+            }
+        }
+        _ => Ok((404, JSON, json!({"error": "없는 경로"}).to_string().into_bytes())),
+    }
+}
+
+fn handle(mut stream: TcpStream, r: &Path, base: &Path, port: u16) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let mut lines = head.lines();
+    let mut first = lines.next().unwrap_or("").split_whitespace();
+    let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
+    let host = lines.clone().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.trim().to_string()));
+    // 다른 사이트가 이름만 바꿔 이 서버를 읽지 못하게 Host를 확인한다(DNS rebinding)
+    let allowed = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    let (code, ctype, body) = if method != "GET" {
+        (405, "text/plain; charset=utf-8", b"GET only".to_vec())
+    } else if !host.is_some_and(|h| allowed.contains(&h)) {
+        (403, "text/plain; charset=utf-8", b"bad host".to_vec())
+    } else {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let q: HashMap<String, String> =
+            query.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (percent_decode(k), percent_decode(v))).collect();
+        route(r, base, path, &q).unwrap_or_else(|e| (500, "text/plain; charset=utf-8", format!("{e:#}").into_bytes()))
+    };
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Internal Server Error",
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)?;
+    Ok(())
+}
+
+fn serve(port: u16, cwd: Option<PathBuf>) -> Result<()> {
+    let r = ensure_dirs()?;
+    let base = cwd.map_or_else(std::env::current_dir, Ok)?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("127.0.0.1:{port}에 열 수 없다 (다른 포트: xj serve <포트>)"))?;
+    let port = listener.local_addr()?.port();
+    println!("http://127.0.0.1:{port}/");
+    eprintln!("여기 = {} · 읽기 전용, 이 컴퓨터에서만 접속된다 · 끝내려면 Ctrl+C", base.display());
+    for stream in listener.incoming().flatten() {
+        let (r, base) = (r.clone(), base.clone());
+        std::thread::spawn(move || {
+            let _ = handle(stream, &r, &base, port);
+        });
+    }
+    Ok(())
+}
+
 fn gc(keep_days: u64, as_json: bool) -> Result<()> {
     let r = ensure_dirs()?;
     let mut report = Map::new();
@@ -1625,9 +2034,11 @@ fn main() {
         Cmd::Begin { pid, log, detail, argv } => begin(pid, log, detail, argv),
         Cmd::End { exec_id, state, exit_code, detail } => end(&exec_id, &state, exit_code, detail),
         Cmd::Record => record(),
-        Cmd::Ps { json, cwd, all, stale } => ps(json, cwd, all, stale),
+        Cmd::Ps { json, cwd, here, all, stale } => ps(json, cwd, here, all, stale),
+        Cmd::Select { target, cwd, list, recent } => select(&target, cwd, list, recent).map(|c| std::process::exit(c)),
         Cmd::Count => count(),
         Cmd::LogPath { target, all } => log_path(&target, all),
+        Cmd::Serve { port, cwd } => serve(port, cwd),
         Cmd::Gc { keep_days, json } => gc(keep_days, json),
         Cmd::Run { limit, grace, log, detail, argv } => run(limit, grace, log, detail, argv).map(|c| std::process::exit(c)),
         Cmd::Hooks { action, settings, bin } => hooks(&action, settings, bin).map(|c| std::process::exit(c)),

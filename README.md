@@ -8,9 +8,11 @@
 
 ```
 xj ps                 # 실행 중 목록
-xj tail latest        # 가장 최근 작업의 로그를 따라 보기 (tail -F)
-xj show 01M99H...     # 명령·환경·스크립트·상태 이력
-xj script latest      # 실행했던 스크립트 원본 (원본 파일이 지워졌어도 나온다)
+xj log                # 여기서 실행 중인 작업의 로그 끝부분 (ID를 주지 않는다)
+xj grep '^=== '       # 그 로그에서 찾기
+xj show               # 명령·환경·스크립트·상태 이력
+xj script             # 실행했던 스크립트 원본 (원본 파일이 지워졌어도 나온다)
+xj serve              # 브라우저로 보는 대시보드 (http://127.0.0.1:7878/)
 ```
 
 ## 두 가지 기록 경로
@@ -24,7 +26,7 @@ A는 명령을 고치지 않는다. Bash 도구의 셸 상태(`cd` 유지 등)�
 
 ## 설치
 
-필수: Rust(cargo), [`just`](https://github.com/casey/just), [`duckdb`](https://duckdb.org) CLI, `jq`. 선택: `fzf`(`xj tail pick`), `bat`(`xj script` 강조).
+필수: Rust(cargo), [`just`](https://github.com/casey/just), [`duckdb`](https://duckdb.org) CLI, `jq`. 선택: `fzf`(여럿일 때 고르기), `bat`(`xj script` 강조).
 macOS와 Linux에서 동작한다(macOS에서는 `xr run`이 `caffeinate`로 잠자기를 막는다).
 
 ```sh
@@ -84,9 +86,12 @@ xr end "$id" --state $([ $rc -eq 0 ] && echo succeeded || echo failed) --exit-co
 | 레시피 | 하는 일 |
 | --- | --- |
 | `xj ps [-a] [--stale] [--json]` | 실행 중 목록. `-a`는 끝나지 않은 A단계도(에이전트 열 포함), `--stale`은 Claude 프로세스가 사라진 A단계 기록도 |
-| `xj here` | 지금 디렉터리 아래에서 실행 중인 것만 |
-| `xj tail [ID\|latest\|pick]` | 로그를 따라 보기(끝나지 않는다, 사람용) |
-| `xj log [ID] [N]` | 로그 끝 N줄만 출력하고 끝난다(에이전트용) |
+| `xj here` | 여기(아래 "ID 자리" 참고)서 실행 중인 것만 |
+| `xj tail [ID]` | 로그를 따라 보기(끝나지 않는다, 사람용) |
+| `xj log [ID] [N]` | 로그 끝 N줄만 출력하고 끝난다(에이전트용). `xj log 200`처럼 숫자만 주면 여기 작업의 끝 200줄 |
+| `xj grep '정규식' [ID]` | 로그에서 `grep -E`에 맞는 줄을 줄 번호와 함께 |
+| `xj path [ID]` | 로그 파일 경로만. 예: `less "$(xj path)"` |
+| `xj serve [포트]` | 실행 목록·명령·상태 이력·스크립트·로그(따라 읽기, 정규식 찾기)를 브라우저로 보는 읽기 전용 대시보드. `127.0.0.1`에만 열리고 끝나지 않는다(기본 포트 7878) |
 | `xj recent [N] [A\|B]` | 최근 실행 목록 |
 | `xj show [ID]` | 명령, 상태 이력, 스크립트, 로그 |
 | `xj env [ID] [정규식]` | 실행 시점 환경변수 전부를 `KEY=VALUE` 줄로. 터미널이면 pager로 연다 |
@@ -106,6 +111,19 @@ xr end "$id" --state $([ $rc -eq 0 ] && echo succeeded || echo failed) --exit-co
 
 ID 자리에는 전체 exec_id, 앞부분, `latest`를 쓸 수 있다.
 `latest`는 호출한 쪽의 범위에서 가장 늦게 시작한 B단계 실행이다. `CLAUDE_CODE_SESSION_ID`가 있으면 그 세션, 없으면 현재 디렉터리와 그 아래에서 실행된 것만 본다. 실행 중 여부는 따지지 않는다. 범위 안에 기록이 없으면 실패한다. 전체에서 고르려면 `xr log-path latest --all`을 쓴다.
+
+### ID 자리
+
+`tail`, `log`, `grep`, `path`, `show`, `env`, `script`의 ID는 비워 두면 `here`다.
+
+| 값 | 고르는 것 |
+|---|---|
+| (비움) `here` | 여기서 실행 중인 B단계. 하나면 바로 그것, 여럿이면 터미널에서는 고르는 화면(fzf), 터미널이 아니면 후보를 보이고 종료 코드 3. 실행 중인 것이 없으면 여기서 가장 늦게 시작한 것 |
+| `--choose` (`pick`) | 여기의 실행 중인 것과 최근 끝난 것에서 고른다 |
+| `latest` | 여기서 가장 늦게 시작한 것(실행 중 여부와 무관) |
+| exec_id 또는 앞부분 | 그 실행 |
+
+"여기"는 호출한 세션(`CLAUDE_CODE_SESSION_ID`)이 띄운 실행이 있으면 그것, 없으면 지금 디렉터리 아래이거나 같은 git 저장소(worktree 포함)에서 띄운 실행이다. 판정은 `xr select [TARGET] [--list] [--cwd DIR]`이 한다.
 
 `xj compact`와 `xj gc`는 자동으로 돌지 않는다. 하루 한 번 부르는 곳에 넣는다. 예:
 

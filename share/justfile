@@ -1,14 +1,43 @@
 # xr 전역 justfile. 데이터 디렉터리(XR_HOME, 기본 ~/.xr)에 설치되어 그 자리에서 실행된다.
 # 실행기: xj [레시피] [인자...]  (= just --justfile ~/.xr/justfile ...)
-# ID 자리에는 전체 exec_id, 앞부분(prefix), latest를 쓸 수 있다.
-# 필수: xr, just, duckdb, jq.  선택: fzf(tail pick), bat(script 강조).
+# ID 자리는 비워 두면 here다: 여기(지금 디렉터리 아래 또는 같은 git 저장소·worktree)서 실행 중인 것.
+#   하나면 바로 그것, 여럿이면 고르는 화면(fzf), 없으면 여기서 가장 최근에 끝난 것.
+#   --choose(=pick): 여기의 실행 중·최근 실행에서 고른다.  latest: 여기서 가장 늦게 시작한 것.
+#   전체 exec_id나 앞부분(prefix)도 된다.
+# 필수: xr, just, duckdb, jq.  선택: fzf(고르기), bat(script 강조).
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 export XR_HOME := justfile_directory()
+export XR_HERE := invocation_directory()
 tables := "exec_command environ exec_status script exec_script log log_stat turn"
 db := "duckdb -no-agent -init /dev/null :memory: -cmd '.read spool.sql' -cmd '.read views.sql'"
-pick := "(SELECT exec_id FROM all_exec_command WHERE '{ID}' = 'latest' OR exec_id LIKE '{ID}%' ORDER BY started_at DESC LIMIT 1)"
+pick := "(SELECT exec_id FROM all_exec_command WHERE exec_id LIKE '{ID}%' ORDER BY started_at DESC LIMIT 1)"
+
+# ID 자리 풀이: sel <ID> → "exec_id<TAB>로그경로". 하나로 정해지지 않으면 터미널에서는 fzf로 고르고, 아니면 후보를 보이고 종료 코드 3
+sel := '''
+sel() {
+  local t=${1:-here} out rc=3 id
+  if [ "$t" = pick ] || [ "$t" = --choose ]; then out=$(xr select --list --cwd "$XR_HERE") || return $?
+  else out=$(xr select "$t" --cwd "$XR_HERE") && rc=0 || rc=$?; fi
+  [ "$rc" = 3 ] || { [ "$rc" != 0 ] || printf '%s\n' "$out"; return "$rc"; }
+  [ -n "$out" ] || { echo "여기에 로그가 기록된 실행이 없다 (전체 목록: xj recent 20 B)" >&2; return 1; }
+  if [ -t 2 ] && command -v fzf >/dev/null && { : </dev/tty; } 2>/dev/null; then
+    id=$(printf '%s\n' "$out" | fzf --delimiter='\t' --with-nth=2.. --height=40% --reverse --header='실행을 고른다 (Enter)' | cut -f1) || true
+    [ -n "$id" ] || { echo "고르지 않았다" >&2; return 130; }
+    xr select "$id"
+  else
+    echo "하나로 정해지지 않았다. ID 앞부분을 주거나 터미널에서 --choose로 고른다:" >&2
+    printf '%s\n' "$out" >&2
+    return 3
+  fi
+}
+resolve() {
+  local r; r=$(sel "$1") || exit $?
+  eid=${r%%$'\t'*}; logp=${r#*$'\t'}
+}
+need_log() { [ -n "$logp" ] || { echo "로그 기록이 없는 실행이다: $eid (A단계 출력은 xj output $eid)" >&2; exit 1; }; }
+'''
 
 # 레시피 고르기
 default:
@@ -18,40 +47,66 @@ default:
 ps *args:
     @xr ps {{args}}
 
-# 지금 디렉터리 아래에서 실행 중인 것만
+# 여기(지금 디렉터리 아래 또는 같은 git 저장소·worktree)서 실행 중인 것만
 here *args:
-    @xr ps --cwd '{{invocation_directory()}}' {{args}}
+    @xr ps --here '{{invocation_directory()}}' {{args}}
 
-# 로그를 따라 보기(tail -F). ID: exec_id | latest | pick(fzf)
-tail id="latest":
+# 로그를 따라 보기(tail -F, 끝나지 않는다). ID: 비우면 here | --choose | latest | exec_id 앞부분
+tail id="here":
     #!/usr/bin/env bash
     set -euo pipefail
-    t='{{id}}'
-    if [ "$t" = pick ]; then
-      command -v fzf >/dev/null || { echo "pick에는 fzf가 필요하다" >&2; exit 1; }
-      t=$(xr ps -a --json | jq -r '.data[] | select(.log) | [.exec_id, (.command|tostring|.[0:120])] | @tsv' | fzf --delimiter='\t' --with-nth=2.. | cut -f1)
-    fi
-    p=$(xr log-path "$t")
-    echo "== $p" >&2
-    exec tail -n 50 -F "$p"
+    {{sel}}
+    resolve '{{id}}'; need_log
+    echo "== $logp" >&2
+    exec tail -n 50 -F "$logp"
 
-# 로그 끝부분만 출력하고 끝난다(에이전트용)
-log id="latest" n="50":
+# 로그 끝부분만 출력하고 끝난다(에이전트용). xj log 200 처럼 숫자만 주면 here의 끝 200줄
+log id="here" n="50":
     #!/usr/bin/env bash
     set -euo pipefail
-    p=$(xr log-path '{{id}}')
-    echo "== $p" >&2
-    tail -n '{{n}}' "$p"
+    {{sel}}
+    id='{{id}}'; n='{{n}}'
+    if [[ "$id" =~ ^[0-9]{1,6}$ ]]; then n=$id; id=here; fi
+    resolve "$id"; need_log
+    echo "== $logp" >&2
+    tail -n "$n" "$logp"
+
+# 로그에서 정규식(grep -E)에 맞는 줄을 줄 번호와 함께 찾는다. 예: xj grep '^=== '
+[positional-arguments]
+grep pattern id="here":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{sel}}
+    resolve "${2:-here}"; need_log
+    echo "== $logp" >&2
+    grep -nE -- "$1" "$logp" || { rc=$?; [ "$rc" = 1 ] || exit "$rc"; echo "일치하는 줄 없음" >&2; }
+
+# 로그 파일 경로만 출력한다. 예: less "$(xj path)"
+path id="here":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{sel}}
+    resolve '{{id}}'; need_log
+    printf '%s\n' "$logp"
+
+# 실행·스크립트·로그를 브라우저로 보는 읽기 전용 대시보드(127.0.0.1 전용, 끝나지 않는다). 터미널에서 부르면 브라우저를 연다
+serve port="7878":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -t 1 ] && command -v open >/dev/null; then (sleep 0.7; open 'http://127.0.0.1:{{port}}/') & fi
+    exec xr serve --port '{{port}}' --cwd "$XR_HERE"
 
 # 최근 실행 목록. tier: A | B | 빈칸(전체)
 recent n="20" tier="":
     @{{db}} -c "SELECT exec_id, tier, strftime(started_at, '%m-%d %H:%M:%S') AS started, state, exit_code, took, left(replace(command, chr(10), ' ⏎ '), 70) AS command FROM execs WHERE '{{tier}}' = '' OR tier = '{{tier}}' ORDER BY started_at DESC LIMIT {{n}}"
 
 # 한 실행의 명령, 상태 이력, 스크립트, 로그
-show id="latest":
+show id="here":
     #!/usr/bin/env bash
     set -euo pipefail
-    sel="{{replace(pick, '{ID}', id)}}"
+    {{sel}}
+    resolve '{{id}}'
+    sel="{{replace(pick, '{ID}', '$eid')}}"
     {{db}} <<SQL
     .mode line
     SELECT * EXCLUDE (environ) FROM exec_command WHERE exec_id = $sel;
@@ -62,18 +117,22 @@ show id="latest":
     SQL
 
 # 실행 시점의 환경변수(비밀값은 *** 로 저장됨), KEY=VALUE 줄로 전부. grep: 키 필터(정규식). 터미널이면 pager로 연다
-env id="latest" grep="":
+env id="here" grep="":
     #!/usr/bin/env bash
     set -euo pipefail
-    out=$({{db}} -list -separator '=' -noheader -c "SELECT k, v FROM (SELECT unnest(map_keys(environ)) AS k, unnest(map_values(environ)) AS v FROM exec_command WHERE exec_id = {{replace(pick, '{ID}', id)}}) WHERE '{{grep}}' = '' OR regexp_matches(k, '{{grep}}') ORDER BY k")
+    {{sel}}
+    resolve '{{id}}'
+    out=$({{db}} -list -separator '=' -noheader -c "SELECT k, v FROM (SELECT unnest(map_keys(environ)) AS k, unnest(map_values(environ)) AS v FROM exec_command WHERE exec_id = {{replace(pick, '{ID}', '$eid')}}) WHERE '{{grep}}' = '' OR regexp_matches(k, '{{grep}}') ORDER BY k")
     if [ -t 1 ]; then printf '%s\n' "$out" | ${PAGER:-less -FRSX}; else printf '%s\n' "$out"; fi
 
 # 실행했던 스크립트 원본(파일이 지워졌어도 나온다)
-script id="latest":
+script id="here":
     #!/usr/bin/env bash
     set -euo pipefail
+    {{sel}}
+    resolve '{{id}}'
     viewer=cat; command -v bat >/dev/null && viewer="bat --paging=never --style=header,grid"
-    {{db}} -list -separator $'\t' -noheader -c "SELECT sha256, coalesce(path, '(' || kind || ')'), coalesce(interpreter, '') FROM script WHERE exec_id = {{replace(pick, '{ID}', id)}}" |
+    {{db}} -list -separator $'\t' -noheader -c "SELECT sha256, coalesce(path, '(' || kind || ')'), coalesce(interpreter, '') FROM script WHERE exec_id = {{replace(pick, '{ID}', '$eid')}}" |
     while IFS=$'\t' read -r sha name interp; do
       echo "### $name  [$interp] sha256=${sha:0:12}"
       $viewer "scripts/$sha"; [ -n "$(tail -c1 "scripts/$sha")" ] && echo
