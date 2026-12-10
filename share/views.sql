@@ -114,3 +114,10 @@ SELECT cmd_fp, any_value(cmd_head) AS cmd_head, any_value(cmd_norm) AS cmd_norm,
        count(*) FILTER (WHERE exit_masked) AS masked
 FROM exec_metrics WHERE cmd_fp IS NOT NULL
 GROUP BY cmd_fp;
+
+-- 시간 집계용: 끝까지 간 실행만(lost는 끝을 알 수 없어 시간이 부풀고, running·backgrounded·killed는 자연 종료가 아님).
+-- 시간은 합계가 아니라 중앙값·p90으로 비교한다.
+CREATE OR REPLACE TEMP VIEW exec_timing AS
+SELECT tier, cmd_head, cmd_fp, outcome, ms, started_at
+FROM exec_metrics
+WHERE outcome IN ('succeeded', 'failed') AND ms IS NOT NULL;
