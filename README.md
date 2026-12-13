@@ -182,6 +182,7 @@ n=$(xr count 2>/dev/null || echo 0)
 - A단계 environ은 hook 프로세스의 환경이라 실제 셸 환경과 조금 다를 수 있다(`environ_source = hook`).
 - Bash 도구의 백그라운드 작업은 시작만 보이고 끝은 보이지 않는다(`backgrounded`). 끝까지 추적하려면 그 안에서 `xr run`을 쓴다.
 - A단계 hook은 Claude Code(`--target claude`), Antigravity(`--target agy`, `~/.gemini/config/hooks.json`), Codex CLI(`--target codex`, `~/.codex/hooks.json`, `/hooks` 신뢰 승인 필요)를 지원한다. `agy`에서 B단계(`xr run`)를 샌드박스 안에서 쓰려면 `~/.gemini/antigravity-cli/settings.json`의 `permissions.allow`에 `"write_file(/home/<user>/.xr)"`를 추가한다.
+- WSL의 `agy`에서 Windows `.exe`(`cmd.exe`, `powershell.exe` 등)를 `< /dev/null` 없이 실행하면 PTY 데드락으로 로그가 `0 B`에서 멈출 수 있다. 원인과 자동 부착 hook은 [docs/wsl-agy-exe.md](docs/wsl-agy-exe.md)·[contrib/agy-wsl-exe-stdin.py](contrib/agy-wsl-exe-stdin.py)를 참고한다.
 - `xj running`·`xj keep`·`xj bg`·`xj agents`는 현재 Claude Code 전용이다.
 
 ## 개발
