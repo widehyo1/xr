@@ -33,7 +33,7 @@ macOS와 Linux에서 동작한다(macOS에서는 `xr run`이 `caffeinate`로 잠
 git clone <this repo> && cd xr
 just doctor    # 필요한 도구 진단. 빠졌거나 오래된 것은 설치 명령을 보여 준다
 just install   # xr, xj → $CARGO_HOME/bin, justfile·SQL → $XR_HOME (기본 ~/.xr)
-just hooks     # ~/.claude/settings.json에 hook 6개 등록 (백업을 남긴다)
+just hooks     # ~/.claude/settings.json에 hook 6개 등록 (백업을 남긴다). agy: just hooks agy, codex: just hooks codex, 전체: just hooks all
 xj doctor      # 점검
 ```
 
@@ -181,7 +181,8 @@ n=$(xr count 2>/dev/null || echo 0)
 
 - A단계 environ은 hook 프로세스의 환경이라 실제 셸 환경과 조금 다를 수 있다(`environ_source = hook`).
 - Bash 도구의 백그라운드 작업은 시작만 보이고 끝은 보이지 않는다(`backgrounded`). 끝까지 추적하려면 그 안에서 `xr run`을 쓴다.
-- A단계 hook은 Claude Code 전용이다. 다른 에이전트는 B단계(`xr run`, `xr begin`/`xr end`)로 기록한다.
+- A단계 hook은 Claude Code(`--target claude`), Antigravity(`--target agy`, `~/.gemini/config/hooks.json`), Codex CLI(`--target codex`, `~/.codex/hooks.json`, `/hooks` 신뢰 승인 필요)를 지원한다. `agy`에서 B단계(`xr run`)를 샌드박스 안에서 쓰려면 `~/.gemini/antigravity-cli/settings.json`의 `permissions.allow`에 `"write_file(/home/<user>/.xr)"`를 추가한다.
+- `xj running`·`xj keep`·`xj bg`·`xj agents`는 현재 Claude Code 전용이다.
 
 ## 개발
 

@@ -98,7 +98,7 @@ serve port="7878":
 
 # 최근 실행 목록. tier: A | B | 빈칸(전체)
 recent n="20" tier="":
-    @{{db}} -c "SELECT exec_id, tier, strftime(started_at, '%m-%d %H:%M:%S') AS started, state, exit_code, took, left(replace(command, chr(10), ' ⏎ '), 70) AS command FROM execs WHERE '{{tier}}' = '' OR tier = '{{tier}}' ORDER BY started_at DESC LIMIT {{n}}"
+    @{{db}} -c "SELECT exec_id, tier, agent, strftime(started_at, '%m-%d %H:%M:%S') AS started, state, exit_code, took, left(replace(command, chr(10), ' ⏎ '), 70) AS command FROM execs WHERE '{{tier}}' = '' OR tier = '{{tier}}' ORDER BY started_at DESC LIMIT {{n}}"
 
 # 한 실행의 명령, 상태 이력, 스크립트, 로그
 show id="here":
@@ -140,7 +140,7 @@ script id="here":
 
 # 최근 작업 단위(사용자 발화 1회): 벽시계 시간, 실행 수·시간, 실패, 가려진 실패
 turns n="20":
-    @{{db}} -c "SELECT left(session_id, 8) AS session, turn_seq AS turn, strftime(started_at, '%m-%d %H:%M') AS started, wall_s, execs, exec_s, failed, hidden_failures AS hidden, stdout_bytes AS out_bytes FROM turns ORDER BY started_at DESC LIMIT {{n}}"
+    @{{db}} -c "SELECT coalesce(agent, '-') AS agent, left(session_id, 8) AS session, turn_seq AS turn, strftime(started_at, '%m-%d %H:%M') AS started, wall_s, execs, exec_s, failed, hidden_failures AS hidden, stdout_bytes AS out_bytes FROM turns ORDER BY started_at DESC LIMIT {{n}}"
 
 # 명령 지문별 통계. by: total_s | n | failed | hidden_failures | p90_s
 fp n="20" by="total_s":
@@ -220,7 +220,12 @@ doctor:
     for t in xr just duckdb jq; do command -v $t >/dev/null && ok "$t: $(command -v $t)" || bad "$t가 PATH에 없다"; done
     command -v fzf >/dev/null && ok "fzf: $(command -v fzf) (선택)" || warn "fzf 없음 (선택)"
     b=$(command -v bat || command -v batcat) && ok "bat: $b (선택)" || warn "bat 없음 (선택)"
-    xr hooks status | sed 's/^/        /'; xr hooks status >/dev/null && ok "Claude Code hook 등록됨" || warn "hook 미등록: xr hooks install (A단계 기록 안 됨)"
+    for ag in claude agy codex; do
+      if command -v "$ag" >/dev/null 2>&1 || [ "$ag" = claude ]; then
+        xr hooks status --target "$ag" | sed 's/^/        /'
+        xr hooks status --target "$ag" >/dev/null && ok "$ag hook 등록됨" || warn "$ag hook 미등록: xr hooks install --target $ag"
+      fi
+    done
     [ -w spool ] && ok "spool 쓰기 가능: $XR_HOME/spool" || bad "spool에 쓸 수 없다"
     today=$(date +%F); pending=0
     for f in spool/2*.jsonl; do [ -e "$f" ] || continue; d=$(basename "$f" .jsonl); [[ "$d" < "$today" ]] && pending=$((pending+1)); done
@@ -230,12 +235,34 @@ doctor:
     if [ -s hook-errors.log ]; then warn "hook 오류 $(wc -l < hook-errors.log | tr -d ' ')줄, 마지막:"; tail -3 hook-errors.log | sed 's/^/        /'; else ok "hook 오류 없음"; fi
     exit $fail
 
-# A단계 실행의 출력. Claude Code 대화 기록(~/.claude/projects/*/<session>.jsonl)에서 tool_use_id로 찾는다
+# A단계 실행의 출력. 에이전트별 대화/출력 기록(claude, agy, codex)에서 찾는다
 output id="latest":
     #!/usr/bin/env bash
     set -euo pipefail
-    IFS=$'\t' read -r tu sid aid < <({{db}} -list -separator $'\t' -noheader -c "SELECT coalesce(tool_use_id, '-'), coalesce(session_id, '-'), coalesce(agent_id, '-') FROM all_exec_command WHERE tier = 'A' AND ('{{id}}' = 'latest' OR exec_id LIKE '{{id}}%') ORDER BY started_at DESC LIMIT 1") || true
+    IFS=$'\t' read -r ag tu sid aid outp trp < <({{db}} -list -separator $'\t' -noheader -c "SELECT coalesce(agent, 'claude'), coalesce(tool_use_id, '-'), coalesce(session_id, '-'), coalesce(agent_id, '-'), coalesce(output_path, '-'), coalesce(transcript_path, '-') FROM all_exec_command WHERE tier = 'A' AND ('{{id}}' = 'latest' OR exec_id LIKE '{{id}}%') ORDER BY started_at DESC LIMIT 1") || true
     [ -n "${tu:-}" ] && [ "$tu" != - ] || { echo "A단계 실행을 찾지 못했다: {{id}} (B단계는 xj log)" >&2; exit 1; }
+    if [ "$ag" = agy ]; then
+      if [ "$outp" != - ] && [ -f "$outp" ]; then
+        cat "$outp"
+        exit 0
+      fi
+      if [ "$trp" != - ] && [ -f "$trp" ]; then
+        echo "output_path가 없다($outp). transcript: $trp" >&2; exit 1
+      fi
+      echo "agy 출력 파일을 찾지 못했다: $outp" >&2; exit 1
+    fi
+    if [ "$ag" = codex ]; then
+      files=""
+      [ "$trp" != - ] && [ -f "$trp" ] && files="$trp"
+      [ -n "$files" ] || files=$(find "${CODEX_HOME:-$HOME/.codex}/sessions" -name "*${sid}*.jsonl" 2>/dev/null || true)
+      [ -n "$files" ] || { echo "Codex 세션 기록을 찾지 못했다: $sid" >&2; exit 1; }
+      while IFS= read -r f; do
+        grep -qF "\"call_id\":\"$tu\"" "$f" || continue
+        grep -F "\"call_id\":\"$tu\"" "$f" | jq -r --arg tu "$tu" 'select(.type == "response_item" and .payload.type == "function_call_output" and .payload.call_id == $tu) | .payload.output'
+        exit 0
+      done <<< "$files"
+      echo "Codex 출력을 찾지 못했다: $tu" >&2; exit 1
+    fi
     projects=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
     # 주 세션 기록, 그다음 하위 에이전트 기록(workflow 포함). agent_id를 알면 그 파일을 먼저 본다
     files=$( { ls "$projects"/*/"$sid"/subagents/agent-"$aid".jsonl "$projects"/*/"$sid"/subagents/workflows/*/agent-"$aid".jsonl "$projects"/*/"$sid".jsonl; find "$projects"/*/"$sid"/subagents -name 'agent-*.jsonl'; } 2>/dev/null || true)

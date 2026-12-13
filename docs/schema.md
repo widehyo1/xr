@@ -6,10 +6,10 @@
 
 | type | 필드 | 언제 |
 | --- | --- | --- |
-| `command` | `exec_id`, `tier`(A\|B), `tool_use_id`, `session_id`, `agent`(claude\|codex\|human), `host`, `user`, `uid`, `cwd`, `command`, `argv`(B만), `environ_sha256`, `environ_source`(hook\|process), `pid`, `pgid`(B만), `run_in_background`, `description`, `agent_id`(A, 하위 에이전트), `turn_seq`, `turn_id`, `cmd_fp`, `cmd_norm`, `cmd_head`, `exit_masked` | 실행 시작 1회 |
+| `command` | `exec_id`, `tier`(A\|B), `tool_use_id`, `session_id`, `agent`(claude\|agy\|codex\|human), `host`, `user`, `uid`, `cwd`, `command`, `argv`(B만), `environ_sha256`, `environ_source`(hook\|process), `pid`, `pgid`(B만), `run_in_background`, `description`, `agent_id`(A, 하위 에이전트), `turn_seq`, `turn_id`, `cmd_fp`, `cmd_norm`, `cmd_head`, `exit_masked`, `output_path`(agy A), `transcript_path`(A) | 실행 시작 1회 |
 | `env` | `sha256`, `environ`(마스킹된 키→값) | 처음 보는 환경일 때 1회 |
 | `status` | `exec_id`, `state`, `exit_code`, `detail`, `duration_ms`(A), `background_task_id`(A), `stdout_bytes`·`stderr_bytes`(A의 종료), `error_class`·`error_stream`·`error_line`(A의 종료, B의 `failed` 종료는 로그 끝부분으로 분류하고 `error_stream`은 `log`) | 상태가 바뀔 때마다. B의 `state`에는 `stalled`(감독자가 진전 선언을 못 지켜 끝냄, `detail`은 `stalled <종류>`)가 더 있다 |
-| `turn` | `turn_id`, `session_id`, `turn_seq`, `phase`(start\|end), `cwd`, `prompt_chars`(start) | 사용자 발화(start), 응답 종료(end) |
+| `turn` | `turn_id`, `session_id`, `agent`, `turn_seq`, `phase`(start\|end), `cwd`, `prompt_chars`(start) | 사용자 발화(start), 응답 종료(end) |
 | `script` | `sha256`, `size`, `first_path` | 처음 보는 스크립트 내용일 때 1회. 내용은 `scripts/<sha256>` |
 | `exec_script` | `exec_id`, `sha256`, `path`, `interpreter`, `kind`(file\|heredoc\|inline) | 실행이 쓴 스크립트마다 |
 | `log` | `exec_id`, `path`, `stream`(combined) | B단계 시작 |

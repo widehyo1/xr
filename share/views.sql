@@ -50,7 +50,7 @@ LEFT JOIN (SELECT exec_id, path, arg_max("exists", ts) AS "exists", arg_max(byte
            FROM all_log_stat GROUP BY ALL) st USING (exec_id, path);
 
 CREATE OR REPLACE TEMP VIEW execs AS
-SELECT c.exec_id, c.tier, c.started_at, s.state, s.outcome, s.exit_code,
+SELECT c.exec_id, c.tier, c.agent, c.started_at, s.state, s.outcome, s.exit_code,
        s.last_at - c.started_at AS took, c.session_id, c.tool_use_id, c.cwd, c.command, l.path AS log_path
 FROM all_exec_command c
 LEFT JOIN exec_state_latest s USING (exec_id)
@@ -70,7 +70,7 @@ QUALIFY row_number() OVER (PARTITION BY b.exec_id ORDER BY a.started_at DESC) = 
 -- 계측: 실행 1건의 소요 시간, 출력 크기, 오류 분류, 명령 지문, 작업 단위
 -- hidden_failure = 성공으로 끝났지만 오류 문구가 있고, 종료 코드가 가려졌거나 그 문구가 stderr에 있던 실행
 CREATE OR REPLACE TEMP VIEW exec_metrics AS
-SELECT c.exec_id, c.tier, c.session_id, c.agent_id, c.turn_seq, c.turn_id, c.started_at,
+SELECT c.exec_id, c.tier, c.agent, c.session_id, c.agent_id, c.turn_seq, c.turn_id, c.started_at,
        c.cmd_head, c.cmd_fp, c.cmd_norm, c.exit_masked, s.outcome, s.exit_code,
        coalesce(f.duration_ms, epoch_ms(s.last_at) - epoch_ms(c.started_at)) AS ms,
        f.stdout_bytes, f.stderr_bytes, f.error_class, f.error_stream, f.error_line,
@@ -91,11 +91,11 @@ LEFT JOIN (SELECT exec_id,
 -- 작업 단위(사용자 발화 1회): 벽시계 시간, 실행 수, 실행 시간 합, 실패와 가려진 실패
 CREATE OR REPLACE TEMP VIEW turns AS
 WITH t AS (
-  SELECT turn_id, any_value(session_id) AS session_id, any_value(turn_seq) AS turn_seq,
+  SELECT turn_id, any_value(session_id) AS session_id, any_value(agent) AS agent, any_value(turn_seq) AS turn_seq,
          min(ts) FILTER (WHERE phase = 'start') AS started_at, max(ts) FILTER (WHERE phase = 'end') AS ended_at,
          any_value(prompt_chars) FILTER (WHERE phase = 'start') AS prompt_chars, any_value(cwd) AS cwd
   FROM all_turn GROUP BY turn_id)
-SELECT t.turn_id, t.session_id, t.turn_seq, t.started_at, t.ended_at,
+SELECT t.turn_id, t.session_id, coalesce(any_value(t.agent), any_value(m.agent)) AS agent, t.turn_seq, t.started_at, t.ended_at,
        round(epoch(t.ended_at - t.started_at), 1) AS wall_s,
        count(m.exec_id) AS execs, round(coalesce(sum(m.ms), 0) / 1000.0, 1) AS exec_s,
        count(m.exec_id) FILTER (WHERE m.outcome = 'failed') AS failed,

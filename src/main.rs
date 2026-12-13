@@ -46,10 +46,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Claude Code hook 입력(stdin JSON)을 기록한다. 항상 종료 코드 0
+    /// 에이전트(Claude Code, agy, Codex) hook 입력(stdin JSON)을 기록한다. 항상 종료 코드 0
     Hook {
         /// pre | post | session-start | prompt | stop
         phase: String,
+        /// auto | claude | agy | codex
+        #[arg(long, default_value = "auto")]
+        agent: String,
     },
     /// B단계 실행 시작을 기록하고 "exec_id<TAB>로그경로"를 출력한다
     Begin {
@@ -157,11 +160,14 @@ enum Cmd {
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
-    /// Claude Code settings.json에 xr hook을 등록·해제·점검한다
+    /// 에이전트 설정 파일에 xr hook을 등록·해제·점검한다
     Hooks {
         /// install | uninstall | status
         action: String,
-        /// 설정 파일 (기본: ~/.claude/settings.json)
+        /// 대상 에이전트: claude | agy | codex | all
+        #[arg(long, default_value = "claude")]
+        target: String,
+        /// 설정 파일 (기본: 타깃별 기본 경로)
         #[arg(long)]
         settings: Option<PathBuf>,
         /// hook이 부를 xr 경로 (기본: 지금 실행 중인 xr)
@@ -236,7 +242,7 @@ fn today() -> String {
 
 fn ensure_dirs() -> Result<PathBuf> {
     let r = root();
-    for sub in ["spool", "spool/done", "scripts", "env", "logs", "run/a", "run/b", "run/turn"] {
+    for sub in ["spool", "spool/done", "scripts", "env", "logs", "run/a", "run/b", "run/turn", "run/warn"] {
         let dir = r.join(sub);
         if !dir.is_dir() {
             fs::create_dir_all(&dir).with_context(|| format!("mkdir {}", dir.display()))?;
@@ -302,11 +308,30 @@ fn username() -> String {
 fn agent_name() -> &'static str {
     if std::env::var_os("CLAUDE_CODE_SESSION_ID").is_some() || std::env::var_os("CLAUDECODE").is_some() {
         "claude"
+    } else if std::env::var_os("ANTIGRAVITY_AGENT").is_some() || std::env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some() {
+        "agy"
     } else if std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("CODEX_")) {
         "codex"
     } else {
         "human"
     }
+}
+
+fn current_session_id() -> Option<String> {
+    for key in [
+        "CLAUDE_CODE_SESSION_ID",
+        "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CODEX_SESSION_ID",
+        "CODEX_THREAD_ID",
+    ] {
+        if let Ok(v) = std::env::var(key)
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
+    }
+    None
 }
 
 fn pid_alive(pid: i32) -> bool {
@@ -345,7 +370,14 @@ fn url_password() -> &'static Regex {
 
 fn mask_value(key: &str, value: &str) -> String {
     // 세션 ID는 조인 키라 남긴다
-    if key == "CLAUDE_CODE_SESSION_ID" {
+    if matches!(
+        key,
+        "CLAUDE_CODE_SESSION_ID"
+            | "ANTIGRAVITY_CONVERSATION_ID"
+            | "ANTIGRAVITY_ROOT_CONVERSATION_ID"
+            | "CODEX_SESSION_ID"
+            | "CODEX_THREAD_ID"
+    ) {
         return value.to_string();
     }
     if secret_key().is_match(key) || secret_value().is_match(value) {
@@ -992,24 +1024,135 @@ fn current_turn(session: Option<&str>) -> (Option<u64>, Option<String>) {
     (v["turn_seq"].as_u64(), v["turn_id"].as_str().map(String::from))
 }
 
-/// UserPromptSubmit: 새 작업 단위를 연다. 발화 내용은 저장하지 않고 길이만 남긴다.
-fn hook_prompt(p: &Value) -> Result<()> {
-    let Some(session) = p["session_id"].as_str().filter(|s| !s.is_empty()) else { return Ok(()) };
-    ensure_dirs()?;
-    let seq = current_turn(Some(session)).0.unwrap_or(0) + 1;
-    let (turn_id, started) = (new_id(), now_ts());
-    fs::write(turn_file(session), serde_json::to_vec(&json!({"turn_seq": seq, "turn_id": turn_id, "started_at": started}))?)?;
-    append(obj(json!({
-        "type": "turn", "ts": started, "phase": "start", "session_id": session, "turn_seq": seq, "turn_id": turn_id,
-        "cwd": p["cwd"], "prompt_chars": p["prompt"].as_str().map(|s| s.chars().count()),
-    })))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookAgent {
+    Claude,
+    Agy,
+    Codex,
+}
+
+impl HookAgent {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+            Self::Codex => "codex",
+        }
+    }
+}
+
+fn resolve_hook_agent(flag: &str, p: &Value) -> Result<HookAgent> {
+    match flag {
+        "claude" => Ok(HookAgent::Claude),
+        "agy" => Ok(HookAgent::Agy),
+        "codex" => Ok(HookAgent::Codex),
+        "auto" => {
+            if p.get("conversationId").is_some() || p.get("toolCall").is_some() || p.get("hookEventName").is_some() {
+                Ok(HookAgent::Agy)
+            } else if p.get("turn_id").is_some() && p.get("permission_mode").is_some() {
+                Ok(HookAgent::Codex)
+            } else {
+                Ok(HookAgent::Claude)
+            }
+        }
+        other => bail!("알 수 없는 hook 에이전트: {other} (auto | claude | agy | codex)"),
+    }
+}
+
+fn agy_session_ids(p: &Value) -> (Option<&str>, Option<&str>) {
+    let conv = p["conversationId"].as_str().filter(|s| !s.is_empty());
+    let root_conv = p["rootConversationId"].as_str().filter(|s| !s.is_empty());
+    match (root_conv, conv) {
+        (Some(r), Some(c)) if r != c => (Some(r), Some(c)),
+        (Some(r), _) => (Some(r), None),
+        (None, c) => (c, None),
+    }
+}
+
+fn warn_file(conv: &str) -> PathBuf {
+    root().join("run/warn").join(safe_name(conv))
+}
+
+fn elapsed_ms_since(started: Option<&str>) -> Option<i64> {
+    let t = chrono::DateTime::parse_from_rfc3339(started?).ok()?;
+    Some((chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_milliseconds().max(0))
+}
+
+/// agy PostToolUse의 `result`(또는 steps/<idx>/output.txt)에서 (exit_code, output_body, is_backgrounded) 추출.
+fn parse_agy_result(text: &str) -> (Option<i64>, &str, bool) {
+    let bg = text.contains("Tool is running as a background task");
+    let (header, body) = match text.split_once("\n\nCommand output:\n") {
+        Some((h, b)) => (h, b),
+        None => (text.lines().next().unwrap_or(""), ""),
+    };
+    (exit_code_in(header), body, bg)
+}
+
+/// UserPromptSubmit(Claude/Codex) 또는 PreInvocation(agy): 새 작업 단위를 연다. 발화 내용은 저장하지 않고 길이만 남긴다.
+fn hook_prompt(p: &Value, agent: HookAgent) -> Result<()> {
+    match agent {
+        HookAgent::Agy => {
+            let (session, _) = agy_session_ids(p);
+            let conv = p["conversationId"].as_str().filter(|s| !s.is_empty());
+            let inv = p["invocationNum"].as_u64().unwrap_or(0);
+            if inv == 0
+                && let Some(session) = session
+            {
+                ensure_dirs()?;
+                let seq = current_turn(Some(session)).0.unwrap_or(0) + 1;
+                let (turn_id, started) = (new_id(), now_ts());
+                fs::write(turn_file(session), serde_json::to_vec(&json!({"turn_seq": seq, "turn_id": turn_id, "started_at": started}))?)?;
+                append(obj(json!({
+                    "type": "turn", "ts": started, "phase": "start", "agent": "agy",
+                    "session_id": session, "turn_seq": seq, "turn_id": turn_id,
+                    "cwd": p["cwd"], "prompt_chars": p["lastUserInput"].as_str().map(|s| s.chars().count()),
+                })))?;
+            }
+            if let Some(c) = conv {
+                let wf = warn_file(c);
+                if let Ok(text) = fs::read_to_string(&wf) {
+                    let _ = fs::remove_file(&wf);
+                    if !text.trim().is_empty() {
+                        println!("{}", json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}));
+                        return Ok(());
+                    }
+                }
+            }
+            println!("{{}}");
+            Ok(())
+        }
+        HookAgent::Claude | HookAgent::Codex => {
+            let Some(session) = p["session_id"].as_str().filter(|s| !s.is_empty()) else { return Ok(()) };
+            ensure_dirs()?;
+            let seq = current_turn(Some(session)).0.unwrap_or(0) + 1;
+            let turn_id = p["turn_id"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(new_id);
+            let started = now_ts();
+            fs::write(turn_file(session), serde_json::to_vec(&json!({"turn_seq": seq, "turn_id": turn_id, "started_at": started}))?)?;
+            append(obj(json!({
+                "type": "turn", "ts": started, "phase": "start", "agent": agent.as_str(),
+                "session_id": session, "turn_seq": seq, "turn_id": turn_id,
+                "cwd": p["cwd"], "prompt_chars": p["prompt"].as_str().map(|s| s.chars().count()),
+            })))
+        }
+    }
 }
 
 /// Stop: 작업 단위를 닫는다. 같은 발화에서 Stop이 여러 번 오면 마지막 것이 끝 시각이다.
-fn hook_stop(p: &Value) -> Result<()> {
-    let session = p["session_id"].as_str();
-    let (Some(seq), Some(turn_id)) = current_turn(session) else { return Ok(()) };
-    append(obj(json!({"type": "turn", "phase": "end", "session_id": session, "turn_seq": seq, "turn_id": turn_id, "cwd": p["cwd"]})))
+fn hook_stop(p: &Value, agent: HookAgent) -> Result<()> {
+    let session = match agent {
+        HookAgent::Agy => agy_session_ids(p).0,
+        HookAgent::Claude | HookAgent::Codex => p["session_id"].as_str(),
+    };
+    if let (Some(seq), Some(turn_id)) = current_turn(session) {
+        append(obj(json!({
+            "type": "turn", "phase": "end", "agent": agent.as_str(),
+            "session_id": session, "turn_seq": seq, "turn_id": turn_id, "cwd": p["cwd"],
+        })))?;
+    }
+    if agent == HookAgent::Agy {
+        println!("{}", json!({"decision": "stop"}));
+    }
+    Ok(())
 }
 
 // ---------- 명령 ----------
@@ -1020,34 +1163,83 @@ fn read_stdin_json() -> Result<Value> {
     Ok(serde_json::from_str(&buf)?)
 }
 
-fn hook(phase: &str) -> Result<()> {
+fn hook(phase: &str, agent_flag: &str) -> Result<()> {
     let payload = read_stdin_json()?;
+    let agent = resolve_hook_agent(agent_flag, &payload)?;
     match phase {
-        "pre" => hook_pre(&payload),
-        "post" => hook_post(&payload),
-        "session-start" => hook_session_start(&payload),
-        "prompt" => hook_prompt(&payload),
-        "stop" => hook_stop(&payload),
+        "pre" => hook_pre(&payload, agent),
+        "post" => hook_post(&payload, agent),
+        "session-start" => hook_session_start(&payload, agent),
+        "prompt" => hook_prompt(&payload, agent),
+        "stop" => hook_stop(&payload, agent),
         _ => bail!("알 수 없는 hook 단계: {phase}"),
     }
 }
 
-fn hook_pre(p: &Value) -> Result<()> {
-    if p["tool_name"] != "Bash" {
-        return Ok(());
-    }
-    let command = p["tool_input"]["command"].as_str().unwrap_or_default();
-    let tool_use_id = p["tool_use_id"].as_str().unwrap_or_default();
+fn hook_pre(p: &Value, agent: HookAgent) -> Result<()> {
+    let (command, tool_use_id, session, agent_id, description, run_in_background, output_path, transcript_path) = match agent {
+        HookAgent::Agy => {
+            if p["toolCall"]["name"] != "run_command" {
+                println!("{{}}");
+                return Ok(());
+            }
+            let args = &p["toolCall"]["args"];
+            let cmd = args["CommandLine"].as_str().unwrap_or_default();
+            let tu = p["toolCall"]["id"].as_str().unwrap_or_default();
+            let (sid, aid) = agy_session_ids(p);
+            let out_path = match (p["artifactDirectoryPath"].as_str(), p["stepIdx"].as_u64()) {
+                (Some(dir), Some(idx)) => Some(PathBuf::from(dir).join(".system_generated/steps").join(idx.to_string()).join("output.txt")),
+                _ => None,
+            };
+            let tpath = p["transcriptPath"].as_str().filter(|s| !s.is_empty()).map(String::from);
+            (
+                cmd,
+                tu,
+                sid,
+                aid,
+                args["toolSummary"].clone(),
+                args["IsDaemon"].as_bool().unwrap_or(false),
+                out_path.map(|x| x.to_string_lossy().into_owned()),
+                tpath,
+            )
+        }
+        HookAgent::Claude | HookAgent::Codex => {
+            if p["tool_name"] != "Bash" {
+                return Ok(());
+            }
+            let cmd = p["tool_input"]["command"].as_str().unwrap_or_default();
+            let tu = p["tool_use_id"].as_str().unwrap_or_default();
+            let sid = p["session_id"].as_str().filter(|s| !s.is_empty());
+            let aid = p["agent_id"].as_str().filter(|s| !s.is_empty());
+            let tpath = p["transcript_path"].as_str().filter(|s| !s.is_empty()).map(String::from);
+            (
+                cmd,
+                tu,
+                sid,
+                aid,
+                p["tool_input"]["description"].clone(),
+                p["tool_input"]["run_in_background"].as_bool().unwrap_or(false),
+                None,
+                tpath,
+            )
+        }
+    };
     let cwd = p["cwd"].as_str().map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let exec_id = new_id();
     let r = ensure_dirs()?;
     let started = now_ts();
-    let claude_pid = std::env::var("CLAUDE_PID").ok().and_then(|v| v.parse::<i32>().ok());
+    let agent_pid = match agent {
+        HookAgent::Claude => std::env::var("CLAUDE_PID").ok().and_then(|v| v.parse::<i32>().ok()),
+        HookAgent::Agy | HookAgent::Codex => None,
+    };
     let norm = normalize(command);
     if !tool_use_id.is_empty() {
         let entry = json!({
-            "exec_id": exec_id, "tier": "A", "tool_use_id": tool_use_id, "session_id": p["session_id"],
-            "started_at": started, "cwd": cwd, "command": command, "claude_pid": claude_pid, "agent_id": p["agent_id"],
+            "exec_id": exec_id, "tier": "A", "agent": agent.as_str(),
+            "tool_use_id": tool_use_id, "session_id": session,
+            "started_at": started, "cwd": cwd, "command": command,
+            "agent_pid": agent_pid, "claude_pid": agent_pid, "agent_id": agent_id,
+            "output_path": output_path, "transcript_path": transcript_path,
             "cmd_head": norm.head, "exit_masked": norm.masked,
         });
         fs::write(r.join("run/a").join(safe_name(tool_use_id)), serde_json::to_vec(&entry)?)?;
@@ -1055,29 +1247,108 @@ fn hook_pre(p: &Value) -> Result<()> {
     let env_sha = record_environ()?;
     let mut event = obj(json!({
         "type": "command", "ts": started, "exec_id": exec_id, "tier": "A",
-        "tool_use_id": tool_use_id, "session_id": p["session_id"], "agent": "claude", "agent_id": p["agent_id"],
+        "tool_use_id": tool_use_id, "session_id": session, "agent": agent.as_str(), "agent_id": agent_id,
         "host": hostname(), "user": username(), "uid": unsafe { libc::getuid() },
         "cwd": cwd, "command": command, "argv": Value::Null,
         "environ_sha256": env_sha, "environ_source": "hook",
         "pid": Value::Null, "pgid": Value::Null,
-        "run_in_background": p["tool_input"]["run_in_background"].as_bool().unwrap_or(false),
-        "description": p["tool_input"]["description"],
+        "run_in_background": run_in_background,
+        "description": description,
+        "output_path": output_path, "transcript_path": transcript_path,
     }));
-    event.extend(command_metrics(&norm, p["session_id"].as_str()));
+    event.extend(command_metrics(&norm, session));
     append(event)?;
     append(obj(json!({"type": "status", "ts": started, "exec_id": exec_id, "state": "running"})))?;
     let mut found = Vec::new();
     detect(command, &cwd, &mut found);
-    record_scripts(&exec_id, found)
+    record_scripts(&exec_id, found)?;
+    if agent == HookAgent::Agy {
+        println!("{{}}");
+    }
+    Ok(())
 }
 
 fn exit_code_in(text: &str) -> Option<i64> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(?i)exit code[: ]+(\d+)").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"(?i)(?:exit (?:code|status)|exited with code)[: ]+(\d+)").unwrap());
     re.captures(text)?.get(1)?.as_str().parse().ok()
 }
 
-fn hook_post(p: &Value) -> Result<()> {
+fn hook_post(p: &Value, agent: HookAgent) -> Result<()> {
+    match agent {
+        HookAgent::Agy => hook_post_agy(p),
+        HookAgent::Claude | HookAgent::Codex => hook_post_claude_codex(p),
+    }
+}
+
+fn hook_post_agy(p: &Value) -> Result<()> {
+    if p["toolCall"]["name"] != "run_command" {
+        println!("{{}}");
+        return Ok(());
+    }
+    let tool_use_id = p["toolCall"]["id"].as_str().unwrap_or_default();
+    if tool_use_id.is_empty() {
+        println!("{{}}");
+        return Ok(());
+    }
+    let entry_path = ensure_dirs()?.join("run/a").join(safe_name(tool_use_id));
+    let Ok(raw) = fs::read(&entry_path) else {
+        println!("{{}}");
+        return Ok(());
+    };
+    let entry: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let exec_id = entry["exec_id"].as_str().unwrap_or_default().to_string();
+    let duration_ms = elapsed_ms_since(entry["started_at"].as_str());
+    let err_str = p["error"].as_str().unwrap_or_default();
+    let result_text = p["result"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| entry["output_path"].as_str().and_then(|path| fs::read_to_string(path).ok()))
+        .unwrap_or_default();
+    let (parsed_code, body, is_bg) = parse_agy_result(&result_text);
+    let (state, code, detail) = if !err_str.is_empty() {
+        ("failed", exit_code_in(err_str).or(parsed_code), Some(err_str.chars().take(300).collect()))
+    } else if is_bg {
+        ("backgrounded", None, Some("background task".to_string()))
+    } else if let Some(c) = parsed_code
+        && c != 0
+    {
+        ("failed", Some(c), Some(format!("exited with code {c}")))
+    } else {
+        ("succeeded", parsed_code.or(Some(0)), None)
+    };
+    let head = entry["cmd_head"].as_str().unwrap_or_default();
+    let reader = READERS.contains(&head);
+    let found = if state == "failed" {
+        let src = if !err_str.is_empty() { err_str } else { body };
+        classify_error(src).map(|f| ("error", f))
+    } else {
+        classify_error(body).filter(|(_, line)| !reader || tool_message(line, head)).map(|f| ("stdout", f))
+    };
+    append(obj(json!({
+        "type": "status", "exec_id": exec_id, "state": state, "exit_code": code, "detail": detail,
+        "duration_ms": duration_ms, "background_task_id": Value::Null,
+        "stdout_bytes": body.len(),
+        "stderr_bytes": Value::Null,
+        "error_class": found.as_ref().map(|(_, (class, _))| *class),
+        "error_stream": found.as_ref().map(|(stream, _)| *stream),
+        "error_line": found.as_ref().map(|(_, (_, line))| line.as_str()),
+    })))?;
+    let _ = fs::remove_file(entry_path);
+    if state == "succeeded" {
+        let masked = entry["exit_masked"].as_bool().unwrap_or(false);
+        if let Some(text) = found.as_ref().and_then(|(stream, (class, line))| post_warning(class, stream, line, masked))
+            && let Some(conv) = p["conversationId"].as_str().filter(|s| !s.is_empty())
+        {
+            let _ = fs::write(warn_file(conv), text);
+        }
+    }
+    println!("{{}}");
+    Ok(())
+}
+
+fn hook_post_claude_codex(p: &Value) -> Result<()> {
     if p["tool_name"] != "Bash" {
         return Ok(());
     }
@@ -1105,9 +1376,17 @@ fn hook_post(p: &Value) -> Result<()> {
     } else {
         ("succeeded", Some(0), None, None)
     };
-    // 출력 계측: 종료 코드가 가려져도 실패를 찾을 수 있게 크기와 오류 문구를 남긴다.
-    // stderr는 강한 신호, stdout은 읽기 명령이면 내용일 뿐이라 보지 않는다.
-    let (stdout, stderr) = (resp["stdout"].as_str().unwrap_or_default(), resp["stderr"].as_str().unwrap_or_default());
+    // 출력 계측: Claude는 객체({stdout, stderr}), Codex exec_command는 문자열로 올 수 있다.
+    let (stdout, stderr, stdout_bytes, stderr_bytes) = if let Some(s) = resp.as_str() {
+        (s, "", Some(s.len()), None)
+    } else {
+        (
+            resp["stdout"].as_str().unwrap_or_default(),
+            resp["stderr"].as_str().unwrap_or_default(),
+            resp["stdout"].as_str().map(str::len),
+            resp["stderr"].as_str().map(str::len),
+        )
+    };
     let head = entry["cmd_head"].as_str().unwrap_or_default();
     let reader = READERS.contains(&head);
     let found = if failure {
@@ -1115,11 +1394,12 @@ fn hook_post(p: &Value) -> Result<()> {
     } else {
         classify_error(stderr).map(|f| ("stderr", f)).or_else(|| classify_error(stdout).filter(|(_, line)| !reader || tool_message(line, head)).map(|f| ("stdout", f)))
     };
+    let duration_ms = p.get("duration_ms").filter(|v| !v.is_null()).cloned().or_else(|| elapsed_ms_since(entry["started_at"].as_str()).map(|ms| json!(ms)));
     append(obj(json!({
         "type": "status", "exec_id": exec_id, "state": state, "exit_code": code, "detail": detail,
-        "duration_ms": p["duration_ms"], "background_task_id": bg,
-        "stdout_bytes": if failure { p["error"].as_str().map(str::len) } else { resp["stdout"].as_str().map(str::len) },
-        "stderr_bytes": resp["stderr"].as_str().map(str::len),
+        "duration_ms": duration_ms, "background_task_id": bg,
+        "stdout_bytes": if failure { p["error"].as_str().map(str::len) } else { stdout_bytes },
+        "stderr_bytes": stderr_bytes,
         "error_class": found.as_ref().map(|(_, (class, _))| *class),
         "error_stream": found.as_ref().map(|(stream, _)| *stream),
         "error_line": found.as_ref().map(|(_, (_, line))| line.as_str()),
@@ -1134,7 +1414,7 @@ fn hook_post(p: &Value) -> Result<()> {
     Ok(())
 }
 
-fn hook_session_start(p: &Value) -> Result<()> {
+fn hook_session_start(p: &Value, agent: HookAgent) -> Result<()> {
     let cwd = p["cwd"].as_str().map(PathBuf::from);
     let rows: Vec<Value> = running_b()?
         .into_iter()
@@ -1149,6 +1429,9 @@ fn hook_session_start(p: &Value) -> Result<()> {
     // 검사기가 한 번이라도 돈 적이 있는데 heartbeat가 오래됐으면 멈춘 것이다
     let watch_down = watch["heartbeat_at"].as_f64().map(|t| now - t).filter(|age| *age > WATCH_STALE_SECS);
     if rows.is_empty() && watch_down.is_none() {
+        if agent == HookAgent::Agy {
+            println!("{{}}");
+        }
         return Ok(());
     }
     let mut text = String::new();
@@ -1174,7 +1457,10 @@ fn hook_session_start(p: &Value) -> Result<()> {
             (age / 60.0) as i64
         ));
     }
-    let out = json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}});
+    let out = match agent {
+        HookAgent::Agy => json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}),
+        HookAgent::Claude | HookAgent::Codex => json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}),
+    };
     println!("{out}");
     Ok(())
 }
@@ -1208,7 +1494,7 @@ fn begin_inner(pid: i32, log: Option<PathBuf>, detail: Option<String>, progress:
     };
     let started = now_ts();
     let command = shell_join(argv);
-    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+    let session = current_session_id();
     let entry = json!({
         "exec_id": exec_id, "tier": "B", "pid": pid, "pid_start": pid_start(pid), "cwd": cwd,
         "command": command, "log": log, "started_at": started, "session_id": session, "progress": progress,
@@ -1342,9 +1628,9 @@ fn run(limit: Option<f64>, grace: f64, log: Option<PathBuf>, detail: Option<Stri
     Ok(code)
 }
 
-// ---------- xr hooks: Claude Code 설정 등록 ----------
+// ---------- xr hooks: 에이전트별 설정 등록 ----------
 
-const HOOKS: &[(&str, Option<&str>, &str)] = &[
+const CLAUDE_HOOKS: &[(&str, Option<&str>, &str)] = &[
     ("PreToolUse", Some("Bash"), "hook pre"),
     ("PostToolUse", Some("Bash"), "hook post"),
     ("PostToolUseFailure", Some("Bash"), "hook post"),
@@ -1353,35 +1639,114 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
     ("Stop", None, "hook stop"),
 ];
 
+const CODEX_HOOKS: &[(&str, Option<&str>, &str)] = &[
+    ("PreToolUse", Some("Bash"), "hook pre --agent codex"),
+    ("PostToolUse", Some("Bash"), "hook post --agent codex"),
+    ("SessionStart", None, "hook session-start --agent codex"),
+    ("UserPromptSubmit", None, "hook prompt --agent codex"),
+    ("Stop", None, "hook stop --agent codex"),
+];
+
+const AGY_HOOKS: &[(&str, Option<&str>, &str)] = &[
+    ("PreToolUse", Some("run_command"), "hook pre --agent agy"),
+    ("PostToolUse", Some("run_command"), "hook post --agent agy"),
+    ("SessionStart", None, "hook session-start --agent agy"),
+    ("PreInvocation", None, "hook prompt --agent agy"),
+    ("Stop", None, "hook stop --agent agy"),
+];
+
+fn is_xr_cmd(cmd: &str, phase: &str) -> bool {
+    let mut parts = cmd.split_whitespace();
+    parts.next().is_some_and(|b| base(b) == "xr") && parts.collect::<Vec<_>>().join(" ") == phase
+}
+
 fn is_xr_hook(entry: &Value, phase: &str) -> bool {
+    if entry["command"].as_str().is_some_and(|c| is_xr_cmd(c, phase)) {
+        return true;
+    }
     entry["hooks"].as_array().is_some_and(|hs| {
-        hs.iter().any(|h| {
-            h["command"].as_str().is_some_and(|c| {
-                let mut parts = c.split_whitespace();
-                parts.next().is_some_and(|b| base(b) == "xr") && parts.collect::<Vec<_>>().join(" ") == phase
-            })
-        })
+        hs.iter().any(|h| h["command"].as_str().is_some_and(|c| is_xr_cmd(c, phase)))
     })
 }
 
-fn hooks(action: &str, settings: Option<PathBuf>, bin: Option<PathBuf>) -> Result<i32> {
-    let path = settings.unwrap_or_else(|| home().join(".claude/settings.json"));
+fn write_json_atomic(path: &Path, doc: &Value) -> Result<()> {
+    if path.exists() {
+        let backup = path.with_extension(format!("json.bak-xr-{}", chrono::Local::now().format("%Y%m%d%H%M%S")));
+        fs::copy(path, &backup)?;
+        println!("백업: {}", backup.display());
+    } else if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.xr-tmp");
+    let mut bytes = serde_json::to_vec_pretty(doc)?;
+    bytes.push(b'\n');
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn read_json_or_empty(path: &Path) -> Result<Value> {
+    match fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).with_context(|| format!("JSON 파싱 실패: {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn hooks(action: &str, target: &str, settings: Option<PathBuf>, bin: Option<PathBuf>) -> Result<i32> {
+    if target == "all" {
+        if settings.is_some() {
+            bail!("--target all은 --settings와 함께 쓸 수 없다");
+        }
+        let mut rc = 0;
+        for t in ["claude", "agy", "codex"] {
+            println!("=== {t} ===");
+            rc |= hooks_one(action, t, None, bin.clone())?;
+        }
+        return Ok(rc);
+    }
+    hooks_one(action, target, settings, bin)
+}
+
+fn hooks_one(action: &str, target: &str, settings: Option<PathBuf>, bin: Option<PathBuf>) -> Result<i32> {
     let bin = match bin {
         Some(b) => b,
         None => std::env::current_exe()?,
     };
-    let mut doc: Value = match fs::read(&path) {
-        Ok(b) => serde_json::from_slice(&b).with_context(|| format!("JSON 파싱 실패: {}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => return Err(e.into()),
-    };
+    match target {
+        "claude" => {
+            let path = settings.unwrap_or_else(|| home().join(".claude/settings.json"));
+            hooks_grouped(action, &path, &bin, CLAUDE_HOOKS, None)
+        }
+        "codex" => {
+            let path = settings.unwrap_or_else(|| {
+                std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex")).join("hooks.json")
+            });
+            hooks_grouped(
+                action,
+                &path,
+                &bin,
+                CODEX_HOOKS,
+                Some("참고: Codex TUI에서 /hooks 를 열어 등록된 훅을 신뢰 승인해야 실행됩니다."),
+            )
+        }
+        "agy" => {
+            let path = settings.unwrap_or_else(|| home().join(".gemini/config/hooks.json"));
+            hooks_agy(action, &path, &bin)
+        }
+        other => bail!("target은 claude | agy | codex | all 가운데 하나다: {other}"),
+    }
+}
+
+fn hooks_grouped(action: &str, path: &Path, bin: &Path, spec: &[(&str, Option<&str>, &str)], post_install_note: Option<&str>) -> Result<i32> {
+    let mut doc = read_json_or_empty(path)?;
     let present = |doc: &Value, ev: &str, phase: &str| {
         doc["hooks"][ev].as_array().is_some_and(|a| a.iter().any(|e| is_xr_hook(e, phase)))
     };
     match action {
         "status" => {
             let mut missing = 0;
-            for (ev, _, phase) in HOOKS {
+            for (ev, _, phase) in spec {
                 let ok = present(&doc, ev, phase);
                 missing += usize::from(!ok);
                 println!("{} {ev:<20} xr {phase}", if ok { "ok     " } else { "missing" });
@@ -1395,7 +1760,7 @@ fn hooks(action: &str, settings: Option<PathBuf>, bin: Option<PathBuf>) -> Resul
         bail!("{}의 최상위가 객체가 아니다", path.display());
     }
     let mut changed = 0;
-    for (ev, matcher, phase) in HOOKS {
+    for (ev, matcher, phase) in spec {
         let list = doc["hooks"][*ev].as_array().cloned().unwrap_or_default();
         let has = list.iter().any(|e| is_xr_hook(e, phase));
         let new_list: Vec<Value> = if action == "install" {
@@ -1424,18 +1789,66 @@ fn hooks(action: &str, settings: Option<PathBuf>, bin: Option<PathBuf>) -> Resul
         println!("변경 없음: {}", path.display());
         return Ok(0);
     }
-    if path.exists() {
-        let backup = path.with_extension(format!("json.bak-xr-{}", chrono::Local::now().format("%Y%m%d%H%M%S")));
-        fs::copy(&path, &backup)?;
-        println!("백업: {}", backup.display());
-    } else if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+    write_json_atomic(path, &doc)?;
+    if action == "install"
+        && let Some(note) = post_install_note
+    {
+        println!("{note}");
     }
-    let tmp = path.with_extension("json.xr-tmp");
-    let mut bytes = serde_json::to_vec_pretty(&doc)?;
-    bytes.push(b'\n');
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, &path)?;
+    Ok(0)
+}
+
+fn hooks_agy(action: &str, path: &Path, bin: &Path) -> Result<i32> {
+    let mut doc = read_json_or_empty(path)?;
+    let present = |doc: &Value, ev: &str, phase: &str| {
+        doc["xr"][ev].as_array().is_some_and(|a| a.iter().any(|e| is_xr_hook(e, phase)))
+    };
+    match action {
+        "status" => {
+            let mut missing = 0;
+            for (ev, _, phase) in AGY_HOOKS {
+                let ok = present(&doc, ev, phase);
+                missing += usize::from(!ok);
+                println!("{} {ev:<20} xr {phase}", if ok { "ok     " } else { "missing" });
+            }
+            return Ok(i32::from(missing > 0));
+        }
+        "install" | "uninstall" => {}
+        _ => bail!("action은 install | uninstall | status 가운데 하나다"),
+    }
+    if !doc.is_object() {
+        bail!("{}의 최상위가 객체가 아니다", path.display());
+    }
+    let mut changed = 0;
+    if action == "install" {
+        let mut xr_block = doc.get("xr").and_then(Value::as_object).cloned().unwrap_or_default();
+        for (ev, matcher, phase) in AGY_HOOKS {
+            let list = xr_block.get(*ev).and_then(Value::as_array).cloned().unwrap_or_default();
+            if list.iter().any(|e| is_xr_hook(e, phase)) {
+                continue;
+            }
+            let handler = json!({"type": "command", "command": format!("{} {phase}", bin.display()), "timeout": 5});
+            let entry = match matcher {
+                Some(m) => json!({"matcher": m, "hooks": [handler]}),
+                None => handler,
+            };
+            let new_list: Vec<Value> = list.into_iter().chain([entry]).collect();
+            xr_block.insert((*ev).to_string(), Value::Array(new_list));
+            changed += 1;
+            println!("install {ev} → {} {phase}", bin.display());
+        }
+        if changed > 0 {
+            doc["xr"] = Value::Object(xr_block);
+        }
+    } else if doc.as_object_mut().is_some_and(|m| m.remove("xr").is_some()) {
+        changed = AGY_HOOKS.len();
+        println!("uninstall xr block from {}", path.display());
+    }
+    if changed == 0 {
+        println!("변경 없음: {}", path.display());
+        return Ok(0);
+    }
+    write_json_atomic(path, &doc)?;
     Ok(0)
 }
 
@@ -1829,7 +2242,7 @@ fn ps(as_json: bool, cwd: Option<PathBuf>, here: Option<PathBuf>, all: bool, sta
     let mut rows = running_b()?;
     if all {
         for (_, mut e) in read_entries(&r.join("run/a")) {
-            let pid = e["claude_pid"].as_i64().unwrap_or(0) as i32;
+            let pid = e["agent_pid"].as_i64().or_else(|| e["claude_pid"].as_i64()).unwrap_or(0) as i32;
             let alive = pid == 0 || pid_alive(pid);
             e["alive"] = json!(alive);
             if alive || stale {
@@ -1904,7 +2317,7 @@ fn spool_events(kind: &str) -> Result<Vec<Value>> {
 /// latest의 대상: 호출한 세션(CLAUDE_CODE_SESSION_ID)이 있으면 그 세션의 B단계,
 /// 없으면 현재 디렉터리와 그 아래에서 실행된 B단계 중 가장 늦게 시작한 것. 실행 중 여부는 보지 않는다.
 fn latest_log(all: bool) -> Result<(String, String)> {
-    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty());
+    let session = current_session_id();
     let cwd = std::env::current_dir()?;
     let mut owner: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     for c in spool_events("command")? {
@@ -2346,15 +2759,15 @@ fn gc(keep_days: u64, as_json: bool) -> Result<()> {
             lost.push(id);
         }
     }
-    // 2. A단계: Claude 프로세스가 사라졌거나 24시간이 지나도 종료 이벤트가 없으면 lost
+    // 2. A단계: 에이전트 프로세스가 사라졌거나 24시간이 지나도 종료 이벤트가 없으면 lost
     for (path, e) in read_entries(&r.join("run/a")) {
-        let pid = e["claude_pid"].as_i64().unwrap_or(0) as i32;
+        let pid = e["agent_pid"].as_i64().or_else(|| e["claude_pid"].as_i64()).unwrap_or(0) as i32;
         let age = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
         let gone = (pid > 0 && !pid_alive(pid)) || age > Duration::from_secs(A_STALE_SECS);
         if gone {
             let id = e["exec_id"].as_str().unwrap_or_default().to_string();
             append(obj(json!({"type": "status", "exec_id": id, "state": "lost",
-                "detail": if pid > 0 && !pid_alive(pid) { format!("claude pid {pid} gone without post hook") } else { "no post hook within 24h".to_string() }})))?;
+                "detail": if pid > 0 && !pid_alive(pid) { format!("agent pid {pid} gone without post hook") } else { "no post hook within 24h".to_string() }})))?;
             let _ = fs::remove_file(path);
             lost.push(id);
         }
@@ -2431,7 +2844,7 @@ fn main() {
     let cli = Cli::parse();
     let is_hook = matches!(cli.cmd, Cmd::Hook { .. });
     let result = match cli.cmd {
-        Cmd::Hook { phase } => hook(&phase),
+        Cmd::Hook { phase, agent } => hook(&phase, &agent),
         Cmd::Begin { pid, log, detail, progress, argv } => begin(pid, log, detail, progress, argv),
         Cmd::End { exec_id, state, exit_code, detail } => end(&exec_id, &state, exit_code, detail),
         Cmd::Record => record(),
@@ -2442,7 +2855,7 @@ fn main() {
         Cmd::Serve { port, cwd } => serve(port, cwd),
         Cmd::Gc { keep_days, json } => gc(keep_days, json),
         Cmd::Run { limit, grace, log, detail, argv } => run(limit, grace, log, detail, argv).map(|c| std::process::exit(c)),
-        Cmd::Hooks { action, settings, bin } => hooks(&action, settings, bin).map(|c| std::process::exit(c)),
+        Cmd::Hooks { action, target, settings, bin } => hooks(&action, &target, settings, bin).map(|c| std::process::exit(c)),
         Cmd::Breaker { json, reset, window_hours, cwd, argv } => breaker(json, reset, window_hours, cwd, argv).map(|c| std::process::exit(c)),
         Cmd::Watch { once: _, threshold, no_notify, json } => watch(threshold, !no_notify, json),
         Cmd::Stalls { days, json } => stalls(days, json),
@@ -2474,6 +2887,11 @@ mod tests {
         assert_eq!(mask_value("DATABASE_URL", "postgres://me:pw@host/db"), "postgres://me:***@host/db");
         assert_eq!(mask_value("HOME", "/Users/me"), "/Users/me");
         assert_eq!(mask_value("CLAUDE_CODE_SESSION_ID", "s-1"), "s-1");
+        assert_eq!(mask_value("ANTIGRAVITY_CONVERSATION_ID", "c-1"), "c-1");
+        assert_eq!(mask_value("ANTIGRAVITY_ROOT_CONVERSATION_ID", "r-1"), "r-1");
+        assert_eq!(mask_value("CODEX_SESSION_ID", "x-1"), "x-1");
+        assert_eq!(mask_value("CODEX_THREAD_ID", "t-1"), "t-1");
+        assert_eq!(mask_value("ANTIGRAVITY_CSRF_TOKEN", "secret"), "***");
     }
 
     #[test]
@@ -2490,7 +2908,19 @@ mod tests {
     #[test]
     fn parses_exit_code() {
         assert_eq!(exit_code_in("Exit code 2\nboom"), Some(2));
+        assert_eq!(exit_code_in("exit status 1"), Some(1));
+        assert_eq!(exit_code_in("Command exited with code 3."), Some(3));
         assert_eq!(exit_code_in("nothing"), None);
+    }
+
+    #[test]
+    fn parses_agy_result_header_and_body() {
+        let ok = "Command exited with code 0.\n\nCommand output:\nhello\nexit code 99\n";
+        assert_eq!(parse_agy_result(ok), (Some(0), "hello\nexit code 99\n", false));
+        let fail = "Command exited with code 3.\n\nCommand output:\nboom\r\n";
+        assert_eq!(parse_agy_result(fail), (Some(3), "boom\r\n", false));
+        let bg = "Tool is running as a background task with task id: abc/task-1";
+        assert_eq!(parse_agy_result(bg), (None, "", true));
     }
 
     fn norm(cmd: &str) -> String {

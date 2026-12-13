@@ -14,7 +14,8 @@ SELECT j->>'exec_id' AS exec_id, j->>'tier' AS tier, j->>'tool_use_id' AS tool_u
        j->>'description' AS description, CAST(j->>'ts' AS TIMESTAMPTZ) AS started_at,
        j->>'agent_id' AS agent_id, CAST(j->>'turn_seq' AS INTEGER) AS turn_seq, j->>'turn_id' AS turn_id,
        j->>'cmd_fp' AS cmd_fp, j->>'cmd_norm' AS cmd_norm, j->>'cmd_head' AS cmd_head,
-       CAST(j->>'exit_masked' AS BOOLEAN) AS exit_masked, filename
+       CAST(j->>'exit_masked' AS BOOLEAN) AS exit_masked,
+       j->>'output_path' AS output_path, j->>'transcript_path' AS transcript_path, filename
 FROM raw WHERE j->>'type' = 'command';
 
 CREATE OR REPLACE TEMP VIEW spool_environ AS
@@ -31,7 +32,8 @@ SELECT j->>'exec_id' AS exec_id, CAST(j->>'ts' AS TIMESTAMPTZ) AS ts, j->>'state
 FROM raw WHERE j->>'type' = 'status';
 
 CREATE OR REPLACE TEMP VIEW spool_turn AS
-SELECT j->>'turn_id' AS turn_id, j->>'session_id' AS session_id, CAST(j->>'turn_seq' AS INTEGER) AS turn_seq,
+SELECT j->>'turn_id' AS turn_id, j->>'session_id' AS session_id, j->>'agent' AS agent,
+       CAST(j->>'turn_seq' AS INTEGER) AS turn_seq,
        j->>'phase' AS phase, j->>'cwd' AS cwd, CAST(j->>'prompt_chars' AS BIGINT) AS prompt_chars,
        CAST(j->>'ts' AS TIMESTAMPTZ) AS ts, filename
 FROM raw WHERE j->>'type' = 'turn';

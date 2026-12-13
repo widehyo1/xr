@@ -58,13 +58,13 @@ install: doctor
     install -m 644 share/spool.sql share/views.sql share/justfile '{{xr_home}}/'
     XR_HOME='{{xr_home}}' just --justfile '{{xr_home}}/justfile' init
 
-# Claude Code ~/.claude/settings.json에 xr hook 등록 (백업을 남긴다)
-hooks:
-    '{{bin_dir}}/xr' hooks install --bin '{{bin_dir}}/xr'
+# 에이전트 설정에 xr hook 등록 (기본: claude. target=agy|codex|all 가능. 백업을 남긴다)
+hooks target="claude":
+    '{{bin_dir}}/xr' hooks install --target '{{target}}' --bin '{{bin_dir}}/xr'
 
-# hook 해제
-unhooks:
-    '{{bin_dir}}/xr' hooks uninstall
+# hook 해제 (기본: claude. target=agy|codex|all 가능)
+unhooks target="claude":
+    '{{bin_dir}}/xr' hooks uninstall --target '{{target}}'
 
 watch_label := "io.xr.watch"
 watch_plist := home_directory() / "Library/LaunchAgents" / watch_label + ".plist"

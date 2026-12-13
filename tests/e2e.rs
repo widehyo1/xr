@@ -32,6 +32,11 @@ fn xr_in(home: &Path, args: &[&str], stdin: Option<&str>, session: Option<&str>,
         .args(args)
         .env("XR_HOME", home)
         .env_remove("CLAUDE_PID")
+        .env_remove("ANTIGRAVITY_AGENT")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("ANTIGRAVITY_ROOT_CONVERSATION_ID")
+        .env_remove("CODEX_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -393,4 +398,156 @@ fn serve_lists_execs_and_reads_logs_on_loopback_only() {
     assert_eq!(http_get(port, "/api/list", "evil.example").0, 403);
     child.kill().unwrap();
     let _ = child.wait();
+}
+
+#[test]
+fn agy_hook_lifecycle_records_turn_failure_and_deferred_warning() {
+    let h = home("agy-hook");
+    let art = h.join("brain/conv-1");
+    let tr = art.join(".system_generated/logs/transcript_full.jsonl");
+    let ss = serde_json::json!({
+        "hookEventName": "SessionStart", "conversationId": "conv-1", "rootConversationId": "conv-1",
+        "cwd": "/tmp", "artifactDirectoryPath": art, "transcriptPath": tr
+    })
+    .to_string();
+    assert_eq!(stdout(&xr(&h, &["hook", "session-start", "--agent", "agy"], Some(&ss))), "{}");
+
+    // PreInvocation(0) opens turn 1
+    let pi0 = serde_json::json!({
+        "hookEventName": "PreInvocation", "conversationId": "conv-1", "rootConversationId": "conv-1",
+        "cwd": "/tmp", "invocationNum": 0, "lastUserInput": "빌드해줘"
+    })
+    .to_string();
+    assert_eq!(stdout(&xr(&h, &["hook", "prompt", "--agent", "agy"], Some(&pi0))), "{}");
+
+    // Failing command: agy leaves error="" and puts exit code in result
+    let pre1 = serde_json::json!({
+        "hookEventName": "PreToolUse", "conversationId": "conv-1", "rootConversationId": "conv-1",
+        "cwd": "/tmp", "stepIdx": 2, "artifactDirectoryPath": art, "transcriptPath": tr,
+        "toolCall": {"id": "call_fail", "name": "run_command", "args": {"CommandLine": "sh -c 'echo boom >&2; exit 3'", "toolSummary": "Fail test"}}
+    })
+    .to_string();
+    let post1 = serde_json::json!({
+        "hookEventName": "PostToolUse", "conversationId": "conv-1", "rootConversationId": "conv-1",
+        "cwd": "/tmp", "stepIdx": 2, "error": "",
+        "result": "Command exited with code 3.\n\nCommand output:\nboom\r\n",
+        "toolCall": {"id": "call_fail", "name": "run_command", "args": {"CommandLine": "sh -c 'echo boom >&2; exit 3'"}}
+    })
+    .to_string();
+    assert_eq!(stdout(&xr(&h, &["hook", "pre", "--agent", "agy"], Some(&pre1))), "{}");
+    assert_eq!(stdout(&xr(&h, &["hook", "post", "--agent", "agy"], Some(&post1))), "{}");
+
+    // Hidden failure: exit 0 + masked + error text -> queued for next PreInvocation
+    let pre2 = serde_json::json!({
+        "hookEventName": "PreToolUse", "conversationId": "sub-1", "rootConversationId": "conv-1",
+        "cwd": "/tmp", "stepIdx": 4, "artifactDirectoryPath": art, "transcriptPath": tr,
+        "toolCall": {"id": "call_mask", "name": "run_command", "args": {"CommandLine": "make build 2>&1 | tail -5"}}
+    })
+    .to_string();
+    let post2 = serde_json::json!({
+        "hookEventName": "PostToolUse", "conversationId": "sub-1", "rootConversationId": "conv-1",
+        "cwd": "/tmp", "stepIdx": 4, "error": "",
+        "result": "Command exited with code 0.\n\nCommand output:\nmake: foo.c: No such file or directory\n",
+        "toolCall": {"id": "call_mask", "name": "run_command", "args": {"CommandLine": "make build 2>&1 | tail -5"}}
+    })
+    .to_string();
+    assert_eq!(stdout(&xr(&h, &["hook", "pre"], Some(&pre2))), "{}");
+    assert_eq!(stdout(&xr(&h, &["hook", "post"], Some(&post2))), "{}");
+
+    // Next PreInvocation on sub-1 consumes the warning via injectSteps and does not open a new turn
+    let pi1 = serde_json::json!({
+        "hookEventName": "PreInvocation", "conversationId": "sub-1", "rootConversationId": "conv-1",
+        "cwd": "/tmp", "invocationNum": 1, "lastUserInput": "빌드해줘"
+    })
+    .to_string();
+    let out_pi1 = xr(&h, &["hook", "prompt", "--agent", "agy"], Some(&pi1));
+    let injected: Value = serde_json::from_slice(&out_pi1.stdout).unwrap();
+    let msg = injected["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(msg.contains("[path_missing]") && msg.contains("종료 코드를 가린다"), "{msg}");
+    // Second PreInvocation has no warning left
+    assert_eq!(stdout(&xr(&h, &["hook", "prompt", "--agent", "agy"], Some(&pi1))), "{}");
+
+    // Stop closes turn 1 and returns decision=stop
+    let stop = serde_json::json!({
+        "hookEventName": "Stop", "conversationId": "conv-1", "rootConversationId": "conv-1", "cwd": "/tmp"
+    })
+    .to_string();
+    let stop_out: Value = serde_json::from_slice(&xr(&h, &["hook", "stop", "--agent", "agy"], Some(&stop)).stdout).unwrap();
+    assert_eq!(stop_out["decision"], "stop");
+
+    let ev = events(&h);
+    let cmds: Vec<&Value> = ev.iter().filter(|e| e["type"] == "command").collect();
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0]["agent"], "agy");
+    assert_eq!(cmds[0]["session_id"], "conv-1");
+    assert!(cmds[0]["agent_id"].is_null());
+    assert!(cmds[0]["output_path"].as_str().unwrap().ends_with("steps/2/output.txt"));
+    // Subagent mapped to root session_id + child agent_id
+    assert_eq!(cmds[1]["session_id"], "conv-1");
+    assert_eq!(cmds[1]["agent_id"], "sub-1");
+
+    let fail_st = ev.iter().find(|e| e["type"] == "status" && e["state"] == "failed").unwrap();
+    assert_eq!(fail_st["exit_code"], 3);
+    let turns: Vec<&Value> = ev.iter().filter(|e| e["type"] == "turn").collect();
+    assert_eq!(turns.len(), 2, "PreInvocation(1) must not open a second turn");
+    assert_eq!(turns[0]["agent"], "agy");
+    assert_eq!(turns[0]["prompt_chars"], 4);
+}
+
+#[test]
+fn codex_hook_lifecycle_handles_string_tool_response_and_native_turn_id() {
+    let h = home("codex-hook");
+    let prompt = r#"{"hook_event_name":"UserPromptSubmit","session_id":"cx-1","turn_id":"turn_native_1","permission_mode":"default","cwd":"/tmp","prompt":"test"}"#;
+    let pre = r#"{"hook_event_name":"PreToolUse","session_id":"cx-1","turn_id":"turn_native_1","permission_mode":"default","cwd":"/tmp","tool_name":"Bash","tool_use_id":"call_cx_1","tool_input":{"command":"make build 2>&1 | tail -3"},"transcript_path":"/tmp/rollout.jsonl"}"#;
+    let post = r#"{"hook_event_name":"PostToolUse","session_id":"cx-1","turn_id":"turn_native_1","permission_mode":"default","cwd":"/tmp","tool_name":"Bash","tool_use_id":"call_cx_1","tool_input":{"command":"make build 2>&1 | tail -3"},"tool_response":"make: missing.c: No such file or directory\n"}"#;
+    let stop = r#"{"hook_event_name":"Stop","session_id":"cx-1","turn_id":"turn_native_1","permission_mode":"default","cwd":"/tmp"}"#;
+
+    assert!(xr(&h, &["hook", "prompt", "--agent", "codex"], Some(prompt)).status.success());
+    assert!(xr(&h, &["hook", "pre", "--agent", "codex"], Some(pre)).status.success());
+    let post_out = xr(&h, &["hook", "post", "--agent", "codex"], Some(post));
+    assert!(post_out.status.success());
+    let warn: Value = serde_json::from_slice(&post_out.stdout).unwrap();
+    assert!(warn["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("[path_missing]"));
+    assert!(xr(&h, &["hook", "stop", "--agent", "codex"], Some(stop)).status.success());
+
+    let ev = events(&h);
+    let cmd = ev.iter().find(|e| e["type"] == "command").unwrap();
+    assert_eq!(cmd["agent"], "codex");
+    assert_eq!(cmd["turn_id"], "turn_native_1");
+    assert_eq!(cmd["transcript_path"], "/tmp/rollout.jsonl");
+}
+
+#[test]
+fn hooks_install_agy_and_codex_are_idempotent_and_preserve_existing() {
+    let h = home("hooks-multi");
+    // agy: top-level named hook map
+    let agy_cfg = h.join("agy-hooks.json");
+    fs::write(&agy_cfg, r#"{"other-hook":{"Stop":[{"type":"command","command":"echo keep"}]}}"#).unwrap();
+    let a = agy_cfg.to_str().unwrap();
+    assert_eq!(xr(&h, &["hooks", "status", "--target", "agy", "--settings", a], None).status.code(), Some(1));
+    assert!(xr(&h, &["hooks", "install", "--target", "agy", "--settings", a, "--bin", "/opt/xr"], None).status.success());
+    assert!(xr(&h, &["hooks", "install", "--target", "agy", "--settings", a, "--bin", "/opt/xr"], None).status.success());
+    assert_eq!(xr(&h, &["hooks", "status", "--target", "agy", "--settings", a], None).status.code(), Some(0));
+    let doc: Value = serde_json::from_slice(&fs::read(&agy_cfg).unwrap()).unwrap();
+    assert!(doc.get("other-hook").is_some());
+    assert_eq!(doc["xr"]["PreToolUse"][0]["matcher"], "run_command");
+    assert_eq!(doc["xr"]["PreToolUse"][0]["hooks"][0]["command"], "/opt/xr hook pre --agent agy");
+    assert_eq!(doc["xr"]["PreInvocation"][0]["command"], "/opt/xr hook prompt --agent agy");
+    assert!(xr(&h, &["hooks", "uninstall", "--target", "agy", "--settings", a], None).status.success());
+    let doc: Value = serde_json::from_slice(&fs::read(&agy_cfg).unwrap()).unwrap();
+    assert!(doc.get("other-hook").is_some() && doc.get("xr").is_none());
+
+    // codex: {"hooks": {...}}
+    let cx_cfg = h.join("codex-hooks.json");
+    fs::write(&cx_cfg, r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo keep"}]}]}}"#).unwrap();
+    let c = cx_cfg.to_str().unwrap();
+    assert_eq!(xr(&h, &["hooks", "status", "--target", "codex", "--settings", c], None).status.code(), Some(1));
+    assert!(xr(&h, &["hooks", "install", "--target", "codex", "--settings", c, "--bin", "/opt/xr"], None).status.success());
+    assert_eq!(xr(&h, &["hooks", "status", "--target", "codex", "--settings", c], None).status.code(), Some(0));
+    let doc: Value = serde_json::from_slice(&fs::read(&cx_cfg).unwrap()).unwrap();
+    assert_eq!(doc["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "/opt/xr hook pre --agent codex");
+    assert!(xr(&h, &["hooks", "uninstall", "--target", "codex", "--settings", c], None).status.success());
+    let doc: Value = serde_json::from_slice(&fs::read(&cx_cfg).unwrap()).unwrap();
+    assert_eq!(doc["hooks"]["Stop"].as_array().unwrap().len(), 1);
 }
