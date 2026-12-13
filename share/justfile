@@ -89,13 +89,63 @@ path id="here":
     resolve '{{id}}'; need_log
     printf '%s\n' "$logp"
 
-# 실행·스크립트·로그를 브라우저로 보는 읽기 전용 대시보드(127.0.0.1 전용, 끝나지 않는다). 터미널에서 부르면 브라우저를 연다
-# 브라우저로 실행·스크립트·로그를 본다 (127.0.0.1 읽기 전용). tier: b(기본, 로그/백그라운드만) | all(A단계 포함)
+# 실행·스크립트·로그를 브라우저로 보는 읽기 전용 대시보드(127.0.0.1 전용, 끝나지 않는다). tier: b(기본, 로그/백그라운드만) | all(A단계 포함)
 serve port="7878" tier="b":
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -t 1 ] && command -v open >/dev/null; then (sleep 0.7; open 'http://127.0.0.1:{{port}}/') & fi
     exec xr serve --port '{{port}}' --tier '{{tier}}' --cwd "$XR_HERE"
+
+# 브라우저 대시보드를 백그라운드로 실행하고 접속 URL을 출력한다. stop | restart | [port] [tier]
+serve-bg port="7878" tier="b":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    state="run/serve.json"
+    log="run/serve.log"
+    alive() {
+      [ -f "$state" ] || return 1
+      local pid; pid=$(jq -r '.pid // empty' "$state" 2>/dev/null || true)
+      [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+      ps -o args= -p "$pid" 2>/dev/null | grep -q 'xr serve'
+    }
+    stop_one() {
+      if alive; then
+        local pid; pid=$(jq -r '.pid' "$state")
+        kill "$pid" 2>/dev/null || true
+        rm -f "$state"
+        echo "stopped xr serve (pid $pid)"
+      else
+        rm -f "$state"
+        echo "실행 중인 대시보드 없음"
+      fi
+    }
+    p='{{port}}'
+    t='{{tier}}'
+    if [ "$p" = stop ]; then stop_one; exit 0; fi
+    if [ "$p" = restart ]; then stop_one >/dev/null; p=7878; fi
+    if alive; then
+      jq -r '"\(.url) (running, pid \(.pid), tier=\(.tier))"' "$state"
+      exit 0
+    fi
+    rm -f "$state" "$log"
+    perl -MPOSIX -e 'setsid(); exec @ARGV' xr serve --port "$p" --tier "$t" --cwd "$XR_HERE" </dev/null >"$log" 2>&1 &
+    pid=$!
+    url=""
+    for _ in $(seq 1 30); do
+      url=$(grep -m1 -oE 'http://127\.0\.0\.1:[0-9]+/' "$log" 2>/dev/null || true)
+      [ -n "$url" ] && break
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if [ -z "$url" ] || ! kill -0 "$pid" 2>/dev/null; then
+      cat "$log" >&2 2>/dev/null || true
+      echo "xr serve 시작 실패" >&2
+      exit 1
+    fi
+    actual_port=$(sed -E 's|.*:([0-9]+)/|\1|' <<< "$url")
+    jq -nc --argjson pid "$pid" --argjson port "$actual_port" --arg url "$url" --arg tier "$t" --arg cwd "$XR_HERE" \
+      '{pid: $pid, port: $port, url: $url, tier: $tier, cwd: $cwd}' > "$state"
+    echo "$url"
 
 # 최근 실행 목록. tier: A | B | 빈칸(전체)
 recent n="20" tier="":
