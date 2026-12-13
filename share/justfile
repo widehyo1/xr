@@ -90,11 +90,12 @@ path id="here":
     printf '%s\n' "$logp"
 
 # 실행·스크립트·로그를 브라우저로 보는 읽기 전용 대시보드(127.0.0.1 전용, 끝나지 않는다). 터미널에서 부르면 브라우저를 연다
-serve port="7878":
+# 브라우저로 실행·스크립트·로그를 본다 (127.0.0.1 읽기 전용). tier: b(기본, 로그/백그라운드만) | all(A단계 포함)
+serve port="7878" tier="b":
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -t 1 ] && command -v open >/dev/null; then (sleep 0.7; open 'http://127.0.0.1:{{port}}/') & fi
-    exec xr serve --port '{{port}}' --cwd "$XR_HERE"
+    exec xr serve --port '{{port}}' --tier '{{tier}}' --cwd "$XR_HERE"
 
 # 최근 실행 목록. tier: A | B | 빈칸(전체)
 recent n="20" tier="":
@@ -274,16 +275,25 @@ output id="latest":
     done <<< "$files"
     echo "출력을 찾지 못했다(아직 실행 중이거나 기록이 지워졌다): $tu" >&2; exit 1
 
-# 백그라운드 Bash(run_in_background)의 출력 끝부분. ID: exec_id | task id | latest
+# 백그라운드 작업의 출력 끝부분 (Claude run_in_background / agy background task). ID: exec_id | task id | latest
 bg id="latest" n="50":
     #!/usr/bin/env bash
     set -euo pipefail
-    IFS=$'\t' read -r task sid < <({{db}} -list -separator $'\t' -noheader -c "SELECT s.background_task_id, c.session_id FROM exec_status s JOIN all_exec_command c USING (exec_id) WHERE s.background_task_id IS NOT NULL AND ('{{id}}' = 'latest' OR s.exec_id LIKE '{{id}}%' OR s.background_task_id = '{{id}}') ORDER BY c.started_at DESC LIMIT 1") || true
-    [ -n "${task:-}" ] || { echo "백그라운드 실행을 찾지 못했다: {{id}}" >&2; exit 1; }
-    p=$(ls /private/tmp/claude-"$(id -u)"/*/"$sid"/tasks/"$task".output /tmp/claude-"$(id -u)"/*/"$sid"/tasks/"$task".output 2>/dev/null | head -1 || true)
-    [ -n "$p" ] || { echo "출력 파일이 없다(세션 임시 폴더가 지워졌다): task $task, session $sid" >&2; exit 1; }
-    echo "== $p" >&2
-    tail -n '{{n}}' "$p"
+    IFS=$'\t' read -r eid ag task sid logp < <({{db}} -list -separator $'\t' -noheader -c "SELECT s.exec_id, coalesce(c.agent, 'claude'), coalesce(s.background_task_id, '-'), coalesce(c.session_id, '-'), coalesce(l.path, '-') FROM exec_status s JOIN all_exec_command c USING (exec_id) LEFT JOIN (SELECT exec_id, any_value(path) AS path FROM all_log WHERE stream = 'task' GROUP BY exec_id) l USING (exec_id) WHERE (s.background_task_id IS NOT NULL OR s.state = 'backgrounded') AND ('{{id}}' = 'latest' OR s.exec_id LIKE '{{id}}%' OR s.background_task_id = '{{id}}' OR s.background_task_id LIKE '%/{{id}}') ORDER BY c.started_at DESC LIMIT 1") || true
+    [ -n "${eid:-}" ] || { echo "백그라운드 실행을 찾지 못했다: {{id}}" >&2; exit 1; }
+    if [ "$logp" != - ] && [ -f "$logp" ]; then
+      echo "== $logp ($ag $task)" >&2
+      tail -n '{{n}}' "$logp"
+      exit 0
+    fi
+    if [ "$ag" = claude ] && [ "$task" != - ]; then
+      p=$(ls /private/tmp/claude-"$(id -u)"/*/"$sid"/tasks/"$task".output /tmp/claude-"$(id -u)"/*/"$sid"/tasks/"$task".output 2>/dev/null | head -1 || true)
+      [ -n "$p" ] || { echo "출력 파일이 없다(세션 임시 폴더가 지워졌다): task $task, session $sid" >&2; exit 1; }
+      echo "== $p" >&2
+      tail -n '{{n}}' "$p"
+      exit 0
+    fi
+    echo "출력 파일이 없다: exec_id=$eid agent=$ag task=$task log=$logp" >&2; exit 1
 
 # 지금 실행 중인 Bash 호출(주·하위 에이전트, 백그라운드)과 그 출력 끝 n줄. Claude Code가 실행 중에 쓰는 출력 파일을 읽는다(hook 불필요). keep: 남길 대상(xj keep 참고)
 running n="15" keep="":
@@ -324,21 +334,56 @@ running n="15" keep="":
         shown=$((shown + 1))
       done
     done
-    [ "$shown" -gt 0 ] || echo "실행 중인 Bash 호출 없음"
+    # agy 실행 중 A단계 호출 (run/a의 output_path 직접 조회)
+    while IFS=$'\t' read -r eid aid sid outp cmd; do
+      [ -n "${eid:-}" ] || continue
+      echo "== $eid  agent=agy/${aid:0:8}  session=${sid:0:8}"
+      echo "   \$ ${cmd:0:160}"
+      [ "$outp" != - ] && echo "   $outp"
+      if [ '{{n}}' != 0 ] && [ "$outp" != - ] && [ -f "$outp" ]; then
+        tail -n '{{n}}' "$outp" | sed 's/^/   | /'
+      fi
+      shown=$((shown + 1))
+    done < <(jq -r 'select(.agent == "agy") | [.exec_id, (.agent_id // "-"), (.session_id // "-"), (.output_path // "-"), (.command | gsub("[\\n\\t]"; " "))] | @tsv' <<< "$entries")
+    [ "$shown" -gt 0 ] || echo "실행 중인 Bash/run_command 호출 없음"
 
 # 실행 중인 Bash 호출의 출력을 logs/에 남긴다(끝난 뒤 xj log <ID>). ID: exec_id 앞부분 | all
 keep id="all":
     @just --justfile {{justfile()}} running 0 '{{id}}'
 
-# 세션의 하위 에이전트(workflow 포함)별 상태·마지막 행동·Bash 실행 수. session: current | 세션 ID 앞부분 | latest
+# 세션의 하위 에이전트별 상태·마지막 행동·명령 실행 수 (Claude / agy). session: current | 세션 ID 앞부분 | latest
 agents session="current":
     #!/usr/bin/env bash
     set -euo pipefail
-    projects=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
     s='{{session}}'
-    [ "$s" = current ] && s=${CLAUDE_CODE_SESSION_ID:-latest}
+    if [ "$s" = current ]; then
+      s=${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_ROOT_CONVERSATION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-latest}}}
+    fi
+    # agy 세션인지 먼저 확인 (exec_metrics에 agent='agy'인 하위 에이전트가 있거나 현재 agy 세션인 경우)
+    agy_sid=""
+    if [ "$s" = latest ]; then
+      agy_sid=$({{db}} -list -noheader -c "SELECT session_id FROM exec_metrics WHERE agent = 'agy' AND agent_id IS NOT NULL ORDER BY started_at DESC LIMIT 1" 2>/dev/null || true)
+    else
+      agy_sid=$({{db}} -list -noheader -c "SELECT session_id FROM exec_metrics WHERE agent = 'agy' AND agent_id IS NOT NULL AND session_id LIKE '$s%' ORDER BY started_at DESC LIMIT 1" 2>/dev/null || true)
+    fi
+    projects=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
     if [ "$s" = latest ]; then dir=$(ls -dt "$projects"/*/*/subagents 2>/dev/null | head -1 || true)
     else dir=$(ls -d "$projects"/*/"$s"*/subagents 2>/dev/null | head -1 || true); fi
+    if [ -z "$dir" ] && [ -n "$agy_sid" ]; then
+      echo "== agy session $agy_sid" >&2
+      now=$(date +%s)
+      app_dir=${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}
+      {
+        printf 'AGENT\tLAST\tAGO\tCMDS\tFAIL\tHIDDEN\tLAST COMMAND\n'
+        {{db}} -list -separator $'\t' -noheader -c "SELECT agent_id, count(*), count(*) FILTER (WHERE outcome = 'failed'), count(*) FILTER (WHERE hidden_failure), arg_max(replace(command, chr(10), ' '), started_at), epoch(max(started_at))::BIGINT FROM exec_metrics WHERE session_id = '$agy_sid' AND agent_id IS NOT NULL GROUP BY 1 ORDER BY 6 DESC" |
+        while IFS=$'\t' read -r aid cnt fl hd last_cmd ts; do
+          tr="$app_dir/brain/$aid/.system_generated/logs/transcript.jsonl"
+          if [ -f "$tr" ]; then ts=$(date -r "$tr" +%s); fi
+          printf '%s\t%s\t%sm\t%s\t%s\t%s\t%s\n' "${aid:0:8}" "$(date -d "@$ts" +%H:%M:%S 2>/dev/null || date -r "$ts" +%H:%M:%S)" "$(( (now - ts) / 60 ))" "$cnt" "$fl" "$hd" "${last_cmd:0:70}"
+        done
+      } | column -t -s $'\t'
+      exit 0
+    fi
     [ -n "$dir" ] || { echo "하위 에이전트 기록이 없다: $s" >&2; exit 1; }
     sid=$(basename "$(dirname "$dir")")
     echo "== session $sid" >&2

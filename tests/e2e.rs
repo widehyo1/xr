@@ -551,3 +551,82 @@ fn hooks_install_agy_and_codex_are_idempotent_and_preserve_existing() {
     let doc: Value = serde_json::from_slice(&fs::read(&cx_cfg).unwrap()).unwrap();
     assert_eq!(doc["hooks"]["Stop"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn serve_supports_agy_background_log_and_tier_all_filter() {
+    let h = home("serve-agy");
+    let art = h.join("brain/conv-bg");
+    let step_out = art.join(".system_generated/steps/2/output.txt");
+    let task_log = art.join(".system_generated/tasks/task-7.log");
+    fs::create_dir_all(step_out.parent().unwrap()).unwrap();
+    fs::create_dir_all(task_log.parent().unwrap()).unwrap();
+    fs::write(&step_out, "Command exited with code 0.\n\nCommand output:\nnormal-step-out\n").unwrap();
+    fs::write(&task_log, "bg-line-1\nbg-line-2\n").unwrap();
+
+    // 1. Normal A-tier agy command (has output_path, no log event)
+    let pre_a = serde_json::json!({
+        "hookEventName": "PreToolUse", "conversationId": "conv-bg", "rootConversationId": "conv-bg",
+        "cwd": h, "stepIdx": 2, "artifactDirectoryPath": art,
+        "toolCall": {"id": "call_a", "name": "run_command", "args": {"CommandLine": "echo normal"}}
+    })
+    .to_string();
+    let post_a = serde_json::json!({
+        "hookEventName": "PostToolUse", "conversationId": "conv-bg", "rootConversationId": "conv-bg",
+        "cwd": h, "stepIdx": 2, "error": "", "result": "Command exited with code 0.\n\nCommand output:\nnormal-step-out\n",
+        "toolCall": {"id": "call_a", "name": "run_command", "args": {"CommandLine": "echo normal"}}
+    })
+    .to_string();
+    assert!(xr(&h, &["hook", "pre", "--agent", "agy"], Some(&pre_a)).status.success());
+    assert!(xr(&h, &["hook", "post", "--agent", "agy"], Some(&post_a)).status.success());
+
+    // 2. Backgrounded agy command (emits background_task_id + log event stream="task")
+    let pre_bg = serde_json::json!({
+        "hookEventName": "PreToolUse", "conversationId": "conv-bg", "rootConversationId": "conv-bg",
+        "cwd": h, "stepIdx": 4, "artifactDirectoryPath": art,
+        "toolCall": {"id": "call_bg", "name": "run_command", "args": {"CommandLine": "sleep 30"}}
+    })
+    .to_string();
+    let post_bg = serde_json::json!({
+        "hookEventName": "PostToolUse", "conversationId": "conv-bg", "rootConversationId": "conv-bg",
+        "cwd": h, "stepIdx": 4, "error": "",
+        "result": format!("Tool is running as a background task with task id: conv-bg/task-7\nTask logs are available at: file://{}\n", task_log.display()),
+        "toolCall": {"id": "call_bg", "name": "run_command", "args": {"CommandLine": "sleep 30"}}
+    })
+    .to_string();
+    assert!(xr(&h, &["hook", "pre", "--agent", "agy"], Some(&pre_bg)).status.success());
+    assert!(xr(&h, &["hook", "post", "--agent", "agy"], Some(&post_bg)).status.success());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xr"))
+        .args(["serve", "--port", "0", "--cwd", h.to_str().unwrap()])
+        .env("XR_HOME", &h)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+    let port: u16 = line.trim().trim_end_matches('/').rsplit(':').next().unwrap().parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let json = |t: &str| serde_json::from_str::<Value>(&http_get(port, t, &host).1).unwrap();
+
+    // Default tier="b" shows only the backgrounded agy task (with log event)
+    let list_b = json("/api/list");
+    assert_eq!(list_b["default_tier"], "b");
+    assert_eq!(list_b["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list_b["items"][0]["agent"], "agy");
+    assert_eq!(list_b["items"][0]["state"], "backgrounded");
+    let bg_id = list_b["items"][0]["exec_id"].as_str().unwrap().to_string();
+    assert!(json(&format!("/api/log?id={bg_id}"))["text"].as_str().unwrap().contains("bg-line-2"));
+
+    // tier="all" includes the normal A-tier agy command (steps/2/output.txt)
+    let list_all = json("/api/list?tier=all&agent=agy");
+    assert_eq!(list_all["items"].as_array().unwrap().len(), 2);
+    let a_id = list_all["items"].as_array().unwrap().iter().find(|i| i["command"] == "echo normal").unwrap()["exec_id"].as_str().unwrap().to_string();
+    assert!(json(&format!("/api/log?id={a_id}"))["text"].as_str().unwrap().contains("normal-step-out"));
+
+    // Agent filter excludes agy when filtering for claude
+    assert_eq!(json("/api/list?tier=all&agent=claude")["items"].as_array().unwrap().len(), 0);
+
+    child.kill().unwrap();
+    let _ = child.wait();
+}

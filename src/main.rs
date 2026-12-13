@@ -135,6 +135,9 @@ enum Cmd {
         /// "여기"의 기준 디렉터리 (기본: 현재 디렉터리)
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// 기본 보기 범위: b(B단계·백그라운드 로그만) | all(A단계 output_path 포함)
+        #[arg(long, default_value = "b")]
+        tier: String,
     },
     /// lost·deleted 판정, 로그 상태 갱신, 오래된 로그 삭제
     Gc {
@@ -1078,14 +1081,29 @@ fn elapsed_ms_since(started: Option<&str>) -> Option<i64> {
     Some((chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_milliseconds().max(0))
 }
 
-/// agy PostToolUse의 `result`(또는 steps/<idx>/output.txt)에서 (exit_code, output_body, is_backgrounded) 추출.
-fn parse_agy_result(text: &str) -> (Option<i64>, &str, bool) {
-    let bg = text.contains("Tool is running as a background task");
+#[derive(Debug, PartialEq, Eq)]
+struct AgyResult<'a> {
+    exit_code: Option<i64>,
+    body: &'a str,
+    is_bg: bool,
+    task_id: Option<String>,
+    task_log: Option<String>,
+}
+
+/// agy PostToolUse의 `result`(또는 steps/<idx>/output.txt)에서 종료 코드·본문·백그라운드 정보를 추출한다.
+fn parse_agy_result(text: &str) -> AgyResult<'_> {
+    static TASK_ID: OnceLock<Regex> = OnceLock::new();
+    static TASK_LOG: OnceLock<Regex> = OnceLock::new();
+    let is_bg = text.contains("Tool is running as a background task");
+    let task_id = is_bg.then(|| re(&TASK_ID, r"task id:\s*(\S+)").captures(text).map(|c| c[1].to_string())).flatten();
+    let task_log = is_bg
+        .then(|| re(&TASK_LOG, r"Task logs are available at:\s*(?:file://)?(\S+)").captures(text).map(|c| c[1].to_string()))
+        .flatten();
     let (header, body) = match text.split_once("\n\nCommand output:\n") {
         Some((h, b)) => (h, b),
         None => (text.lines().next().unwrap_or(""), ""),
     };
-    (exit_code_in(header), body, bg)
+    AgyResult { exit_code: exit_code_in(header), body, is_bg, task_id, task_log }
 }
 
 /// UserPromptSubmit(Claude/Codex) 또는 PreInvocation(agy): 새 작업 단위를 연다. 발화 내용은 저장하지 않고 길이만 남긴다.
@@ -1306,35 +1324,41 @@ fn hook_post_agy(p: &Value) -> Result<()> {
         .map(String::from)
         .or_else(|| entry["output_path"].as_str().and_then(|path| fs::read_to_string(path).ok()))
         .unwrap_or_default();
-    let (parsed_code, body, is_bg) = parse_agy_result(&result_text);
+    let parsed = parse_agy_result(&result_text);
     let (state, code, detail) = if !err_str.is_empty() {
-        ("failed", exit_code_in(err_str).or(parsed_code), Some(err_str.chars().take(300).collect()))
-    } else if is_bg {
-        ("backgrounded", None, Some("background task".to_string()))
-    } else if let Some(c) = parsed_code
+        ("failed", exit_code_in(err_str).or(parsed.exit_code), Some(err_str.chars().take(300).collect()))
+    } else if parsed.is_bg {
+        let d = parsed.task_id.as_deref().map_or_else(|| "background task".to_string(), |id| format!("background task {id}"));
+        ("backgrounded", None, Some(d))
+    } else if let Some(c) = parsed.exit_code
         && c != 0
     {
         ("failed", Some(c), Some(format!("exited with code {c}")))
     } else {
-        ("succeeded", parsed_code.or(Some(0)), None)
+        ("succeeded", parsed.exit_code.or(Some(0)), None)
     };
     let head = entry["cmd_head"].as_str().unwrap_or_default();
     let reader = READERS.contains(&head);
     let found = if state == "failed" {
-        let src = if !err_str.is_empty() { err_str } else { body };
+        let src = if !err_str.is_empty() { err_str } else { parsed.body };
         classify_error(src).map(|f| ("error", f))
     } else {
-        classify_error(body).filter(|(_, line)| !reader || tool_message(line, head)).map(|f| ("stdout", f))
+        classify_error(parsed.body).filter(|(_, line)| !reader || tool_message(line, head)).map(|f| ("stdout", f))
     };
     append(obj(json!({
         "type": "status", "exec_id": exec_id, "state": state, "exit_code": code, "detail": detail,
-        "duration_ms": duration_ms, "background_task_id": Value::Null,
-        "stdout_bytes": body.len(),
+        "duration_ms": duration_ms, "background_task_id": parsed.task_id,
+        "stdout_bytes": parsed.body.len(),
         "stderr_bytes": Value::Null,
         "error_class": found.as_ref().map(|(_, (class, _))| *class),
         "error_stream": found.as_ref().map(|(stream, _)| *stream),
         "error_line": found.as_ref().map(|(_, (_, line))| line.as_str()),
     })))?;
+    if parsed.is_bg
+        && let Some(log_path) = parsed.task_log
+    {
+        append(obj(json!({"type": "log", "exec_id": exec_id, "path": log_path, "stream": "task"})))?;
+    }
     let _ = fs::remove_file(entry_path);
     if state == "succeeded" {
         let masked = entry["exit_masked"].as_bool().unwrap_or(false);
@@ -2418,6 +2442,8 @@ impl Scope {
 /// 로그가 있는 실행 하나(후보)
 struct Cand {
     exec_id: String,
+    tier: String,
+    agent: String,
     log: String,
     started: String,
     cwd: Option<String>,
@@ -2438,8 +2464,8 @@ impl Cand {
     }
 }
 
-/// 로그 기록이 있는 실행 전부, 늦게 시작한 것이 앞.
-fn log_candidates() -> Result<Vec<Cand>> {
+/// 로그 기록이 있는 실행 전부, 늦게 시작한 것이 앞. include_a=true면 output_path가 있는 A단계 실행도 포함한다.
+fn log_candidates(include_a: bool) -> Result<Vec<Cand>> {
     let mut cmds: HashMap<String, Value> = HashMap::new();
     for c in spool_events("command")? {
         if let Some(id) = c["exec_id"].as_str() {
@@ -2468,6 +2494,8 @@ fn log_candidates() -> Result<Vec<Cand>> {
         let text = |k: &str| c.and_then(|c| c[k].as_str()).map(String::from);
         out.push(Cand {
             exec_id: id.to_string(),
+            tier: text("tier").unwrap_or_else(|| "B".into()),
+            agent: text("agent").unwrap_or_else(|| "unknown".into()),
             log: l["path"].as_str().unwrap_or_default().to_string(),
             started: l["ts"].as_str().unwrap_or_default().to_string(),
             cwd: text("cwd"),
@@ -2477,6 +2505,31 @@ fn log_candidates() -> Result<Vec<Cand>> {
             running: running.contains(id),
         });
     }
+    if include_a {
+        let running_a: HashSet<String> = read_entries(&ensure_dirs()?.join("run/a"))
+            .into_iter()
+            .filter_map(|(_, e)| e["exec_id"].as_str().map(String::from))
+            .collect();
+        for (id, c) in &cmds {
+            if seen.contains(id) {
+                continue;
+            }
+            let Some(out_path) = c["output_path"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let text = |k: &str| c[k].as_str().map(String::from);
+            out.push(Cand {
+                exec_id: id.clone(),
+                tier: text("tier").unwrap_or_else(|| "A".into()),
+                agent: text("agent").unwrap_or_else(|| "unknown".into()),
+                log: out_path.to_string(),
+                started: text("ts").unwrap_or_default(),
+                cwd: text("cwd"),
+                session: text("session_id"),
+                command: text("command").unwrap_or_default(),
+                state: states.get(id).cloned().unwrap_or_else(|| "?".into()),
+                running: running_a.contains(id),
+            });
+        }
+    }
     out.sort_by(|a, b| b.started.cmp(&a.started));
     Ok(out)
 }
@@ -2484,7 +2537,7 @@ fn log_candidates() -> Result<Vec<Cand>> {
 /// 종료 코드: 0 = 하나를 골랐다, 3 = 여럿이라 고르지 못했다(후보를 stdout에 출력).
 fn select(target: &str, cwd: Option<PathBuf>, list: bool, recent: usize) -> Result<i32> {
     ensure_dirs()?;
-    let all = log_candidates()?;
+    let all = log_candidates(false)?;
     let pick = |c: &Cand| {
         println!("{}\t{}", c.exec_id, c.log);
         Ok(0)
@@ -2499,7 +2552,7 @@ fn select(target: &str, cwd: Option<PathBuf>, list: bool, recent: usize) -> Resu
             }
         };
     }
-    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty());
+    let session = current_session_id();
     let mut scope = Scope::new(cwd.map_or_else(std::env::current_dir, Ok)?, session);
     // 호출한 세션의 실행이 있으면 그것만, 없으면 디렉터리·저장소 기준
     let own: Vec<&Cand> = all.iter().filter(|c| scope.session_matches(c.session.as_deref())).collect();
@@ -2549,7 +2602,8 @@ const GREP_MAX_LINES: usize = 2000;
 impl Cand {
     fn to_json(&self, here: bool) -> Value {
         json!({
-            "exec_id": self.exec_id, "running": self.running, "state": self.state, "started_at": self.started,
+            "exec_id": self.exec_id, "tier": self.tier, "agent": self.agent,
+            "running": self.running, "state": self.state, "started_at": self.started,
             "cwd": self.cwd, "session_id": self.session, "command": self.command, "log": self.log, "here": here,
         })
     }
@@ -2628,7 +2682,7 @@ fn api_exec(r: &Path, c: &Cand, here: bool) -> Result<Value> {
 }
 
 /// (상태 코드, content-type, 본문)
-fn route(r: &Path, base: &Path, path: &str, q: &HashMap<String, String>) -> Result<(u16, &'static str, Vec<u8>)> {
+fn route(r: &Path, base: &Path, default_tier: &str, path: &str, q: &HashMap<String, String>) -> Result<(u16, &'static str, Vec<u8>)> {
     const JSON: &str = "application/json; charset=utf-8";
     let ok = |v: Value| Ok((200, JSON, v.to_string().into_bytes()));
     let mut scope = Scope::new(base.to_path_buf(), None);
@@ -2636,12 +2690,20 @@ fn route(r: &Path, base: &Path, path: &str, q: &HashMap<String, String>) -> Resu
         "/" => Ok((200, "text/html; charset=utf-8", DASHBOARD.as_bytes().to_vec())),
         "/api/list" => {
             let all = q.get("scope").is_some_and(|s| s == "all");
+            let tier = q.get("tier").map(String::as_str).filter(|s| !s.is_empty()).unwrap_or(default_tier);
+            let include_a = tier == "all";
+            let agent_filter = q.get("agent").map(String::as_str).filter(|s| !s.is_empty() && *s != "all");
             let recent = q.get("recent").and_then(|v| v.parse::<usize>().ok()).unwrap_or(30);
             let mut ended = 0;
             let mut items = Vec::new();
-            for c in log_candidates()? {
+            for c in log_candidates(include_a)? {
                 let here = scope.dir_matches(c.cwd.as_deref());
                 if !all && !here {
+                    continue;
+                }
+                if let Some(af) = agent_filter
+                    && c.agent != af
+                {
                     continue;
                 }
                 if !c.running {
@@ -2653,11 +2715,11 @@ fn route(r: &Path, base: &Path, path: &str, q: &HashMap<String, String>) -> Resu
                 items.push(c.to_json(here));
             }
             items.sort_by_key(|i| !i["running"].as_bool().unwrap_or(false));
-            ok(json!({"dir": scope.dir, "repo": scope.repo, "items": items}))
+            ok(json!({"dir": scope.dir, "repo": scope.repo, "default_tier": default_tier, "tier": tier, "items": items}))
         }
         "/api/exec" | "/api/log" => {
             let id = q.get("id").map(String::as_str).unwrap_or("");
-            let Some(c) = log_candidates()?.into_iter().find(|c| c.exec_id == id) else {
+            let Some(c) = log_candidates(true)?.into_iter().find(|c| c.exec_id == id) else {
                 return Ok((404, JSON, json!({"error": "그 exec_id의 로그 기록이 없다"}).to_string().into_bytes()));
             };
             if path == "/api/log" {
@@ -2683,7 +2745,7 @@ fn route(r: &Path, base: &Path, path: &str, q: &HashMap<String, String>) -> Resu
     }
 }
 
-fn handle(mut stream: TcpStream, r: &Path, base: &Path, port: u16) -> Result<()> {
+fn handle(mut stream: TcpStream, r: &Path, base: &Path, port: u16, default_tier: &str) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut buf = Vec::new();
@@ -2710,7 +2772,7 @@ fn handle(mut stream: TcpStream, r: &Path, base: &Path, port: u16) -> Result<()>
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let q: HashMap<String, String> =
             query.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (percent_decode(k), percent_decode(v))).collect();
-        route(r, base, path, &q).unwrap_or_else(|e| (500, "text/plain; charset=utf-8", format!("{e:#}").into_bytes()))
+        route(r, base, default_tier, path, &q).unwrap_or_else(|e| (500, "text/plain; charset=utf-8", format!("{e:#}").into_bytes()))
     };
     let reason = match code {
         200 => "OK",
@@ -2729,17 +2791,22 @@ fn handle(mut stream: TcpStream, r: &Path, base: &Path, port: u16) -> Result<()>
     Ok(())
 }
 
-fn serve(port: u16, cwd: Option<PathBuf>) -> Result<()> {
+fn serve(port: u16, cwd: Option<PathBuf>, tier: &str) -> Result<()> {
+    let default_tier = match tier {
+        "b" | "B" => "b".to_string(),
+        "all" | "ALL" | "a" | "A" => "all".to_string(),
+        other => bail!("tier는 b | all 가운데 하나다: {other}"),
+    };
     let r = ensure_dirs()?;
     let base = cwd.map_or_else(std::env::current_dir, Ok)?;
     let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("127.0.0.1:{port}에 열 수 없다 (다른 포트: xj serve <포트>)"))?;
     let port = listener.local_addr()?.port();
     println!("http://127.0.0.1:{port}/");
-    eprintln!("여기 = {} · 읽기 전용, 이 컴퓨터에서만 접속된다 · 끝내려면 Ctrl+C", base.display());
+    eprintln!("여기 = {} · 기본 보기 = {default_tier} · 읽기 전용, 이 컴퓨터에서만 접속된다 · 끝내려면 Ctrl+C", base.display());
     for stream in listener.incoming().flatten() {
-        let (r, base) = (r.clone(), base.clone());
+        let (r, base, dt) = (r.clone(), base.clone(), default_tier.clone());
         std::thread::spawn(move || {
-            let _ = handle(stream, &r, &base, port);
+            let _ = handle(stream, &r, &base, port, &dt);
         });
     }
     Ok(())
@@ -2852,7 +2919,7 @@ fn main() {
         Cmd::Select { target, cwd, list, recent } => select(&target, cwd, list, recent).map(|c| std::process::exit(c)),
         Cmd::Count => count(),
         Cmd::LogPath { target, all } => log_path(&target, all),
-        Cmd::Serve { port, cwd } => serve(port, cwd),
+        Cmd::Serve { port, cwd, tier } => serve(port, cwd, &tier),
         Cmd::Gc { keep_days, json } => gc(keep_days, json),
         Cmd::Run { limit, grace, log, detail, argv } => run(limit, grace, log, detail, argv).map(|c| std::process::exit(c)),
         Cmd::Hooks { action, target, settings, bin } => hooks(&action, &target, settings, bin).map(|c| std::process::exit(c)),
@@ -2916,11 +2983,14 @@ mod tests {
     #[test]
     fn parses_agy_result_header_and_body() {
         let ok = "Command exited with code 0.\n\nCommand output:\nhello\nexit code 99\n";
-        assert_eq!(parse_agy_result(ok), (Some(0), "hello\nexit code 99\n", false));
+        assert_eq!(parse_agy_result(ok), AgyResult { exit_code: Some(0), body: "hello\nexit code 99\n", is_bg: false, task_id: None, task_log: None });
         let fail = "Command exited with code 3.\n\nCommand output:\nboom\r\n";
-        assert_eq!(parse_agy_result(fail), (Some(3), "boom\r\n", false));
-        let bg = "Tool is running as a background task with task id: abc/task-1";
-        assert_eq!(parse_agy_result(bg), (None, "", true));
+        assert_eq!(parse_agy_result(fail), AgyResult { exit_code: Some(3), body: "boom\r\n", is_bg: false, task_id: None, task_log: None });
+        let bg = "Tool is running as a background task with task id: abc/task-1\nTask logs are available at: file:///tmp/task-1.log\n";
+        assert_eq!(
+            parse_agy_result(bg),
+            AgyResult { exit_code: None, body: "", is_bg: true, task_id: Some("abc/task-1".into()), task_log: Some("/tmp/task-1.log".into()) }
+        );
     }
 
     fn norm(cmd: &str) -> String {
