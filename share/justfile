@@ -279,7 +279,19 @@ output id="latest":
 bg id="latest" n="50":
     #!/usr/bin/env bash
     set -euo pipefail
-    IFS=$'\t' read -r eid ag task sid logp < <({{db}} -list -separator $'\t' -noheader -c "SELECT s.exec_id, coalesce(c.agent, 'claude'), coalesce(s.background_task_id, '-'), coalesce(c.session_id, '-'), coalesce(l.path, '-') FROM exec_status s JOIN all_exec_command c USING (exec_id) LEFT JOIN (SELECT exec_id, any_value(path) AS path FROM all_log WHERE stream = 'task' GROUP BY exec_id) l USING (exec_id) WHERE (s.background_task_id IS NOT NULL OR s.state = 'backgrounded') AND ('{{id}}' = 'latest' OR s.exec_id LIKE '{{id}}%' OR s.background_task_id = '{{id}}' OR s.background_task_id LIKE '%/{{id}}') ORDER BY c.started_at DESC LIMIT 1") || true
+    # 1. agy 실시간 백그라운드 로그(tasks/task-<stepIdx>.log) 우선 확인
+    while IFS=$'\t' read -r eid outp; do
+      [ -n "${eid:-}" ] && [ "$outp" != - ] || continue
+      tlog="$(dirname "$(dirname "$(dirname "$outp")")")/tasks/task-$(basename "$(dirname "$outp")").log"
+      [ -f "$tlog" ] || continue
+      if [ '{{id}}' = latest ] || [[ "$eid" == '{{id}}'* ]] || [ "$(basename "$tlog" .log)" = '{{id}}' ]; then
+        echo "== $tlog (agy $eid)" >&2
+        tail -n '{{n}}' "$tlog"
+        exit 0
+      fi
+    done < <({{db}} -list -separator $'\t' -noheader -c "SELECT exec_id, coalesce(output_path, '-') FROM all_exec_command WHERE agent = 'agy' AND output_path IS NOT NULL ORDER BY started_at DESC LIMIT 30")
+    # 2. 기록된 backgrounded / stream='task' 로그 조회
+    IFS=$'\t' read -r eid ag task sid logp < <({{db}} -list -separator $'\t' -noheader -c "SELECT s.exec_id, coalesce(c.agent, 'claude'), coalesce(s.background_task_id, '-'), coalesce(c.session_id, '-'), coalesce(l.path, '-') FROM exec_status s JOIN all_exec_command c USING (exec_id) LEFT JOIN (SELECT exec_id, any_value(path) AS path FROM all_log WHERE stream = 'task' GROUP BY exec_id) l USING (exec_id) WHERE (s.background_task_id IS NOT NULL OR l.path IS NOT NULL) AND ('{{id}}' = 'latest' OR s.exec_id LIKE '{{id}}%' OR s.background_task_id = '{{id}}' OR s.background_task_id LIKE '%/{{id}}') ORDER BY c.started_at DESC LIMIT 1") || true
     [ -n "${eid:-}" ] || { echo "백그라운드 실행을 찾지 못했다: {{id}}" >&2; exit 1; }
     if [ "$logp" != - ] && [ -f "$logp" ]; then
       echo "== $logp ($ag $task)" >&2
@@ -334,14 +346,19 @@ running n="15" keep="":
         shown=$((shown + 1))
       done
     done
-    # agy 실행 중 A단계 호출 (run/a의 output_path 직접 조회)
+    # agy 실행 중 A단계 호출 (실시간 백그라운드 tasks/task-<idx>.log 우선, 없으면 output_path)
     while IFS=$'\t' read -r eid aid sid outp cmd; do
       [ -n "${eid:-}" ] || continue
+      show_log="$outp"
+      if [ "$outp" != - ]; then
+        tlog="$(dirname "$(dirname "$(dirname "$outp")")")/tasks/task-$(basename "$(dirname "$outp")").log"
+        [ -f "$tlog" ] && show_log="$tlog"
+      fi
       echo "== $eid  agent=agy/${aid:0:8}  session=${sid:0:8}"
       echo "   \$ ${cmd:0:160}"
-      [ "$outp" != - ] && echo "   $outp"
-      if [ '{{n}}' != 0 ] && [ "$outp" != - ] && [ -f "$outp" ]; then
-        tail -n '{{n}}' "$outp" | sed 's/^/   | /'
+      [ "$show_log" != - ] && echo "   $show_log"
+      if [ '{{n}}' != 0 ] && [ "$show_log" != - ] && [ -f "$show_log" ]; then
+        tail -n '{{n}}' "$show_log" | sed 's/^/   | /'
       fi
       shown=$((shown + 1))
     done < <(jq -r 'select(.agent == "agy") | [.exec_id, (.agent_id // "-"), (.session_id // "-"), (.output_path // "-"), (.command | gsub("[\\n\\t]"; " "))] | @tsv' <<< "$entries")

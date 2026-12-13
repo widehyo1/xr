@@ -1090,19 +1090,27 @@ struct AgyResult<'a> {
     task_log: Option<String>,
 }
 
+/// agy의 steps/<idx>/output.txt 경로에서 대응하는 실시간 백그라운드 로그(tasks/task-<idx>.log) 경로를 유도한다.
+fn agy_task_log_from_output(output_path: &str) -> Option<PathBuf> {
+    let p = Path::new(output_path);
+    let idx = p.parent()?.file_name()?.to_str()?;
+    let sys_gen = p.parent()?.parent()?.parent()?;
+    Some(sys_gen.join("tasks").join(format!("task-{idx}.log")))
+}
+
 /// agy PostToolUse의 `result`(또는 steps/<idx>/output.txt)에서 종료 코드·본문·백그라운드 정보를 추출한다.
 fn parse_agy_result(text: &str) -> AgyResult<'_> {
     static TASK_ID: OnceLock<Regex> = OnceLock::new();
     static TASK_LOG: OnceLock<Regex> = OnceLock::new();
-    let is_bg = text.contains("Tool is running as a background task");
-    let task_id = is_bg.then(|| re(&TASK_ID, r"task id:\s*(\S+)").captures(text).map(|c| c[1].to_string())).flatten();
-    let task_log = is_bg
-        .then(|| re(&TASK_LOG, r"Task logs are available at:\s*(?:file://)?(\S+)").captures(text).map(|c| c[1].to_string()))
-        .flatten();
     let (header, body) = match text.split_once("\n\nCommand output:\n") {
         Some((h, b)) => (h, b),
         None => (text.lines().next().unwrap_or(""), ""),
     };
+    let is_bg = header.starts_with("Tool is running as a background task");
+    let task_id = is_bg.then(|| re(&TASK_ID, r"task id:\s*(\S+)").captures(text).map(|c| c[1].to_string())).flatten();
+    let task_log = is_bg
+        .then(|| re(&TASK_LOG, r"Task logs are available at:\s*(?:file://)?(\S+)").captures(text).map(|c| c[1].to_string()))
+        .flatten();
     AgyResult { exit_code: exit_code_in(header), body, is_bg, task_id, task_log }
 }
 
@@ -2505,30 +2513,38 @@ fn log_candidates(include_a: bool) -> Result<Vec<Cand>> {
             running: running.contains(id),
         });
     }
-    if include_a {
-        let running_a: HashSet<String> = read_entries(&ensure_dirs()?.join("run/a"))
-            .into_iter()
-            .filter_map(|(_, e)| e["exec_id"].as_str().map(String::from))
-            .collect();
-        for (id, c) in &cmds {
-            if seen.contains(id) {
-                continue;
-            }
-            let Some(out_path) = c["output_path"].as_str().filter(|s| !s.is_empty()) else { continue };
-            let text = |k: &str| c[k].as_str().map(String::from);
-            out.push(Cand {
-                exec_id: id.clone(),
-                tier: text("tier").unwrap_or_else(|| "A".into()),
-                agent: text("agent").unwrap_or_else(|| "unknown".into()),
-                log: out_path.to_string(),
-                started: text("ts").unwrap_or_default(),
-                cwd: text("cwd"),
-                session: text("session_id"),
-                command: text("command").unwrap_or_default(),
-                state: states.get(id).cloned().unwrap_or_else(|| "?".into()),
-                running: running_a.contains(id),
-            });
+    let running_a: HashSet<String> = read_entries(&ensure_dirs()?.join("run/a"))
+        .into_iter()
+        .filter_map(|(_, e)| e["exec_id"].as_str().map(String::from))
+        .collect();
+    for (id, c) in &cmds {
+        if seen.contains(id) {
+            continue;
         }
+        let Some(out_path) = c["output_path"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let live_task_log = agy_task_log_from_output(out_path).filter(|p| p.is_file());
+        let is_running = running_a.contains(id);
+        // 기본 보기(include_a=false)에서도 agy의 실시간 백그라운드 로그(tasks/task-<idx>.log)가 있으면 포함한다.
+        if !include_a && live_task_log.is_none() {
+            continue;
+        }
+        let log_path = match (&live_task_log, is_running || !Path::new(out_path).is_file()) {
+            (Some(tl), true) => tl.to_string_lossy().into_owned(),
+            _ => out_path.to_string(),
+        };
+        let text = |k: &str| c[k].as_str().map(String::from);
+        out.push(Cand {
+            exec_id: id.clone(),
+            tier: text("tier").unwrap_or_else(|| "A".into()),
+            agent: text("agent").unwrap_or_else(|| "unknown".into()),
+            log: log_path,
+            started: text("ts").unwrap_or_default(),
+            cwd: text("cwd"),
+            session: text("session_id"),
+            command: text("command").unwrap_or_default(),
+            state: states.get(id).cloned().unwrap_or_else(|| "?".into()),
+            running: is_running,
+        });
     }
     out.sort_by(|a, b| b.started.cmp(&a.started));
     Ok(out)
@@ -2991,6 +3007,10 @@ mod tests {
             parse_agy_result(bg),
             AgyResult { exit_code: None, body: "", is_bg: true, task_id: Some("abc/task-1".into()), task_log: Some("/tmp/task-1.log".into()) }
         );
+        // 본문에 백그라운드 안내 문구가 들어 있어도 헤더가 정상 종료면 오탐하지 않는다
+        let body_mentions_bg = "Command exited with code 0.\n\nCommand output:\nTool is running as a background task with task id: fake/1\n";
+        assert!(!parse_agy_result(body_mentions_bg).is_bg);
+        assert_eq!(parse_agy_result(body_mentions_bg).exit_code, Some(0));
     }
 
     fn norm(cmd: &str) -> String {
