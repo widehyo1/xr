@@ -630,3 +630,52 @@ fn serve_supports_agy_background_log_and_tier_all_filter() {
     child.kill().unwrap();
     let _ = child.wait();
 }
+
+#[test]
+fn agy_canceled_a_tier_reaped_on_gc_and_stop() {
+    let h = home("agy-canceled");
+    let art = h.join("brain/conv-cancel");
+    let step_out = art.join(".system_generated/steps/11/output.txt");
+    fs::create_dir_all(step_out.parent().unwrap()).unwrap();
+
+    // PreToolUse만 기록되고 PostToolUse 없이 output.txt에 취소 문구만 남은 경우
+    let pre = serde_json::json!({
+        "hookEventName": "PreToolUse", "conversationId": "conv-cancel", "rootConversationId": "conv-cancel",
+        "cwd": h, "stepIdx": 11, "artifactDirectoryPath": art,
+        "toolCall": {"id": "call_canceled", "name": "run_command", "args": {"CommandLine": "psql -c 'SELECT 1'"}}
+    })
+    .to_string();
+    assert!(xr(&h, &["hook", "pre", "--agent", "agy"], Some(&pre)).status.success());
+    assert!(h.join("run/a/call_canceled").exists());
+
+    fs::write(&step_out, "Command was terminated by signal or canceled.\n\nNo output from the command.").unwrap();
+
+    // xr gc가 killed로 마감하고 run/a 표식을 제거한다
+    let gc_out = xr(&h, &["gc", "--json"], None);
+    assert!(gc_out.status.success());
+    let gc_json: Value = serde_json::from_slice(&gc_out.stdout).unwrap();
+    assert_eq!(gc_json["data"]["canceled"].as_array().unwrap().len(), 1);
+    assert!(!h.join("run/a/call_canceled").exists());
+
+    let evs = events(&h);
+    let killed = evs.iter().find(|e| e["type"] == "status" && e["state"] == "killed").unwrap();
+    assert_eq!(killed["detail"], "canceled in agy (no post hook)");
+
+    // Stop 훅에서도 동일하게 자동 마감된다
+    let step_out2 = art.join(".system_generated/steps/12/output.txt");
+    fs::create_dir_all(step_out2.parent().unwrap()).unwrap();
+    let pre2 = serde_json::json!({
+        "hookEventName": "PreToolUse", "conversationId": "conv-cancel", "rootConversationId": "conv-cancel",
+        "cwd": h, "stepIdx": 12, "artifactDirectoryPath": art,
+        "toolCall": {"id": "call_canceled_2", "name": "run_command", "args": {"CommandLine": "psql -c 'SELECT 2'"}}
+    })
+    .to_string();
+    assert!(xr(&h, &["hook", "pre", "--agent", "agy"], Some(&pre2)).status.success());
+    fs::write(&step_out2, "Command was terminated by signal or canceled.\n").unwrap();
+    let stop = serde_json::json!({
+        "hookEventName": "Stop", "conversationId": "conv-cancel", "rootConversationId": "conv-cancel", "cwd": h
+    })
+    .to_string();
+    assert!(xr(&h, &["hook", "stop", "--agent", "agy"], Some(&stop)).status.success());
+    assert!(!h.join("run/a/call_canceled_2").exists());
+}

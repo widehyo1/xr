@@ -1169,6 +1169,11 @@ fn hook_stop(p: &Value, agent: HookAgent) -> Result<()> {
         HookAgent::Agy => agy_session_ids(p).0,
         HookAgent::Claude | HookAgent::Codex => p["session_id"].as_str(),
     };
+    if agent == HookAgent::Agy
+        && let Ok(r) = ensure_dirs()
+    {
+        let _ = reap_canceled_agy_a(&r);
+    }
     if let (Some(seq), Some(turn_id)) = current_turn(session) {
         append(obj(json!({
             "type": "turn", "phase": "end", "agent": agent.as_str(),
@@ -2271,6 +2276,7 @@ fn elapsed(started: &str) -> String {
 
 fn ps(as_json: bool, cwd: Option<PathBuf>, here: Option<PathBuf>, all: bool, stale: bool) -> Result<()> {
     let r = ensure_dirs()?;
+    let _ = reap_canceled_agy_a(&r);
     let mut rows = running_b()?;
     if all {
         for (_, mut e) in read_entries(&r.join("run/a")) {
@@ -2828,9 +2834,44 @@ fn serve(port: u16, cwd: Option<PathBuf>, tier: &str) -> Result<()> {
     Ok(())
 }
 
+/// agy에서 manage_task(kill) 등으로 취소된 백그라운드 실행은 PostToolUse가 오지 않아 run/a에 남는다.
+/// output_path(steps/<idx>/output.txt)의 첫 줄이 취소 문구면 killed로 마감하고 run/a 표식을 지운다.
+fn agy_output_canceled(entry: &Value) -> bool {
+    if entry["agent"].as_str() != Some("agy") {
+        return false;
+    }
+    let Some(path) = entry["output_path"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    text.lines().next().map(str::trim).is_some_and(|line| line.starts_with("Command was terminated by signal or canceled"))
+}
+
+fn reap_canceled_agy_a(r: &Path) -> Result<Vec<String>> {
+    let mut canceled = Vec::new();
+    for (path, e) in read_entries(&r.join("run/a")) {
+        if agy_output_canceled(&e) {
+            let id = e["exec_id"].as_str().unwrap_or_default().to_string();
+            let duration_ms = elapsed_ms_since(e["started_at"].as_str());
+            append(obj(json!({
+                "type": "status", "exec_id": id, "state": "killed",
+                "detail": "canceled in agy (no post hook)",
+                "duration_ms": duration_ms,
+            })))?;
+            let _ = fs::remove_file(path);
+            canceled.push(id);
+        }
+    }
+    Ok(canceled)
+}
+
 fn gc(keep_days: u64, as_json: bool) -> Result<()> {
     let r = ensure_dirs()?;
     let mut report = Map::new();
+    let canceled = reap_canceled_agy_a(&r)?;
+    report.insert("canceled".into(), json!(canceled));
     // 1. B단계: 감독 프로세스가 사라졌는데 종료 이벤트가 없으면 lost
     let mut lost = Vec::new();
     for (path, e) in read_entries(&r.join("run/b")) {
