@@ -1308,7 +1308,7 @@ fn exit_code_in(text: &str) -> Option<i64> {
 fn hook_post(p: &Value, agent: HookAgent) -> Result<()> {
     match agent {
         HookAgent::Agy => hook_post_agy(p),
-        HookAgent::Claude | HookAgent::Codex => hook_post_claude_codex(p),
+        HookAgent::Claude | HookAgent::Codex => hook_post_claude_codex(p, agent),
     }
 }
 
@@ -1385,7 +1385,7 @@ fn hook_post_agy(p: &Value) -> Result<()> {
     Ok(())
 }
 
-fn hook_post_claude_codex(p: &Value) -> Result<()> {
+fn hook_post_claude_codex(p: &Value, agent: HookAgent) -> Result<()> {
     if p["tool_name"] != "Bash" {
         return Ok(());
     }
@@ -1410,6 +1410,8 @@ fn hook_post_claude_codex(p: &Value) -> Result<()> {
         ("backgrounded", None, Some(format!("background task {id}")), Some(id.to_string()))
     } else if resp["interrupted"].as_bool().unwrap_or(false) {
         ("killed", None, Some("interrupted".to_string()), None)
+    } else if matches!(agent, HookAgent::Codex) {
+        ("exited", None, Some("Codex hook does not provide an exit code".to_string()), None)
     } else {
         ("succeeded", Some(0), None, None)
     };
@@ -1442,7 +1444,7 @@ fn hook_post_claude_codex(p: &Value) -> Result<()> {
         "error_line": found.as_ref().map(|(_, (_, line))| line.as_str()),
     })))?;
     let _ = fs::remove_file(entry_path);
-    if state == "succeeded" {
+    if state == "succeeded" || state == "exited" {
         let masked = entry["exit_masked"].as_bool().unwrap_or(false);
         if let Some(text) = found.as_ref().and_then(|(stream, (class, line))| post_warning(class, stream, line, masked)) {
             println!("{}", json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}));
@@ -1813,7 +1815,14 @@ fn hooks_grouped(action: &str, path: &Path, bin: &Path, spec: &[(&str, Option<&s
             if !has {
                 continue;
             }
-            list.into_iter().filter(|e| !is_xr_hook(e, phase)).collect()
+            list.into_iter().filter_map(|mut e| {
+                if !is_xr_hook(&e, phase) { return Some(e); }
+                if let Some(handlers) = e.get_mut("hooks").and_then(Value::as_array_mut) {
+                    handlers.retain(|h| !h["command"].as_str().is_some_and(|c| is_xr_cmd(c, phase)));
+                    if handlers.is_empty() { return None; }
+                    Some(e)
+                } else if is_xr_hook(&e, phase) { None } else { Some(e) }
+            }).collect()
         };
         if doc.get("hooks").is_none_or(|h| !h.is_object()) {
             doc["hooks"] = json!({});
@@ -2438,7 +2447,8 @@ impl Scope {
 
     fn dir_matches(&mut self, cwd: Option<&str>) -> bool {
         let Some(c) = cwd else { return false };
-        if Path::new(c).starts_with(&self.dir) {
+        let canonical = fs::canonicalize(c).unwrap_or_else(|_| PathBuf::from(c));
+        if canonical.starts_with(&self.dir) {
             return true;
         }
         if self.repo.is_none() {

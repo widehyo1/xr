@@ -515,6 +515,7 @@ fn codex_hook_lifecycle_handles_string_tool_response_and_native_turn_id() {
     assert_eq!(cmd["agent"], "codex");
     assert_eq!(cmd["turn_id"], "turn_native_1");
     assert_eq!(cmd["transcript_path"], "/tmp/rollout.jsonl");
+    assert!(ev.iter().any(|e| e["type"] == "status" && e["state"] == "exited" && e["exit_code"].is_null()));
 }
 
 #[test]
@@ -550,6 +551,18 @@ fn hooks_install_agy_and_codex_are_idempotent_and_preserve_existing() {
     assert!(xr(&h, &["hooks", "uninstall", "--target", "codex", "--settings", c], None).status.success());
     let doc: Value = serde_json::from_slice(&fs::read(&cx_cfg).unwrap()).unwrap();
     assert_eq!(doc["hooks"]["Stop"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn codex_uninstall_preserves_other_handlers_in_shared_matcher() {
+    let h = home("codex-shared-handler");
+    let cfg = h.join("hooks.json");
+    fs::write(&cfg, r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/opt/xr hook pre --agent codex"},{"type":"command","command":"guard"}]},{"matcher":"Other","hooks":[]}]}}"#).unwrap();
+    let c = cfg.to_str().unwrap();
+    assert!(xr(&h, &["hooks", "uninstall", "--target", "codex", "--settings", c], None).status.success());
+    let doc: Value = serde_json::from_slice(&fs::read(cfg).unwrap()).unwrap();
+    assert_eq!(doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "guard");
+    assert_eq!(doc["hooks"]["PreToolUse"][1]["matcher"], "Other");
 }
 
 #[test]

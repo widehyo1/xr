@@ -138,6 +138,7 @@ alias startwork='... && xj compact && xj gc'
 | --- | --- | --- |
 | `running` | 시작됨 | hook pre / `xr begin`·`xr run` |
 | `succeeded` | 종료 코드 0 | hook post / `xr end`·`xr run` |
+| `exited` | 명령은 끝났으나 종료 코드를 알 수 없음 | Codex hook post |
 | `failed` | 종료 코드 0 아님, 또는 실행 실패 | hook post / `xr end`·`xr run` |
 | `killed` | 상한 초과, 신호, 사용자 중단 | hook post / `xr end`·`xr run` |
 | `backgrounded` | Bash 도구가 백그라운드로 넘김 | hook post |
@@ -180,6 +181,7 @@ n=$(xr count 2>/dev/null || echo 0)
 ## 한계
 
 - A단계 environ은 hook 프로세스의 환경이라 실제 셸 환경과 조금 다를 수 있다(`environ_source = hook`).
+- Codex의 Bash PostToolUse hook은 명령 출력을 전달하지만 종료 코드를 제공하지 않을 수 있다. 이 경우 성공·실패를 추측하지 않고 `exited`로 기록한다. 정확한 종료 상태가 필요하면 `xr run`을 사용한다.
 - Bash 도구의 백그라운드 작업은 시작만 보이고 끝은 보이지 않는다(`backgrounded`). 끝까지 추적하려면 그 안에서 `xr run`을 쓴다.
 - A단계 hook은 Claude Code(`--target claude`), Antigravity(`--target agy`, `~/.gemini/config/hooks.json`), Codex CLI(`--target codex`, `~/.codex/hooks.json`, `/hooks` 신뢰 승인 필요)를 지원한다. `agy`에서 B단계(`xr run`)를 샌드박스 안에서 쓰려면 `~/.gemini/antigravity-cli/settings.json`의 `permissions.allow`에 `"write_file(/home/<user>/.xr)"`를 추가한다.
 - WSL의 `agy`에서 Windows `.exe`(`cmd.exe`, `powershell.exe` 등)를 `< /dev/null` 없이 실행하면 PTY 데드락으로 로그가 `0 B`에서 멈출 수 있다. 원인과 자동 부착 hook은 [docs/wsl-agy-exe.md](docs/wsl-agy-exe.md)·[contrib/agy-wsl-exe-stdin.py](contrib/agy-wsl-exe-stdin.py)를 참고한다.
